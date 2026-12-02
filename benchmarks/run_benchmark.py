@@ -180,24 +180,30 @@ def run_corpus_benchmark(corpus_dir: Path | None = None) -> list[dict[str, Any]]
     return rows
 
 
+def _fmt_eng(info: dict[str, Any] | None) -> str:
+    if not info:
+        return "N/A"
+    psnr = "inf" if info["psnr_db"] == "inf" else f"{info['psnr_db']:.1f}dB"
+    return f"{info['bytes']/1024:.1f}K ({info['savings_pct']:.1f}%, {psnr}, {info['ms_ssim']:.4f})"
+
+
 def main() -> None:
     rows = run_corpus_benchmark()
-    print(f"{'Fixture':<24} {'Input':>9} | {'SurgiPDF(bal)':>15} | {'SurgiPDF(max)':>15} | {'QPDF':>15} | {'GS(/printer)':>15}")
-    print("-" * 105)
+    print(
+        f"{'Fixture':<24} {'Input':>8} | "
+        f"{'SurgiPDF(bal)':<28} | {'SurgiPDF(max)':<28} | "
+        f"{'QPDF':<28} | {'GS(/printer)':<28}"
+    )
+    print("-" * 155)
     for r in rows:
         in_kb = r["input_bytes"] / 1024.0
         e = r["engines"]
-        sb = e["surgipdf-balanced"]
-        sm = e["surgipdf-max"]
-        qp = e["qpdf"]
-        gs = e.get("ghostscript-printer")
-        gs_str = f"{gs['bytes']/1024:>6.1f}K ({gs['savings_pct']:>4.1f}%)" if gs else "      N/A      "
         print(
-            f"{r['name']:<24} {in_kb:>7.1f}K | "
-            f"{sb['bytes']/1024:>6.1f}K ({sb['savings_pct']:>4.1f}%) | "
-            f"{sm['bytes']/1024:>6.1f}K ({sm['savings_pct']:>4.1f}%) | "
-            f"{qp['bytes']/1024:>6.1f}K ({qp['savings_pct']:>4.1f}%) | "
-            f"{gs_str}"
+            f"{r['name']:<24} {in_kb:>6.1f}K | "
+            f"{_fmt_eng(e.get('surgipdf-balanced')):<28} | "
+            f"{_fmt_eng(e.get('surgipdf-max')):<28} | "
+            f"{_fmt_eng(e.get('qpdf')):<28} | "
+            f"{_fmt_eng(e.get('ghostscript-printer')):<28}"
         )
     print("\nDetailed JSON:")
     print(json.dumps(rows, indent=2))

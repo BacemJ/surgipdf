@@ -109,18 +109,18 @@ print(telemetry.to_json())
 - **Pytest Suite** (`.\.venv\Scripts\pytest.exe -v` across `tests/test_invariants.py` and `tests/test_perceptual_qa.py`):
   - **26 passed in 86.33s**, covering strict size rollback, idempotency/fast-skipping on healthy JPEG/JP2, disguised 1-bit scans, 1/2/4/8-bit `/Indexed` exactness, tall JBIG2 MMR & MQ round-trips, binary/gradient `/SMask`, nested Form CTM `> 350 DPI` downsampling, legacy CCITT/LZW/RLE/ASCII wrappers, SHA-256 deduplication & ICC optimization, font subsetting text integrity, vector coordinate rounding & `/CropBox` culling, opt-in MRC, `/JXLDecode` & `/BrotliDecode` flags, CLI `--audit-only`/`--verify-qa`, 300 DPI MuPDF MS-SSIM/PSNR/pixel-exact checks, and Ghostscript `gswin64c.exe` error-free rendering.
 
-- **Corpus Benchmark** (`.\.venv\Scripts\python.exe benchmarks\run_benchmark.py` against synthetic fixtures from `tests/fixtures/generator.py`; `ocrmypdf` was not installed on the test machine):
+- **Corpus Benchmark** (`.\.venv\Scripts\python.exe benchmarks\run_benchmark.py` against synthetic fixtures from `tests/fixtures/generator.py`; `ocrmypdf` was not installed on the test machine; format: `Size (Savings%, PSNR, MS-SSIM)`):
 
 | Fixture | Input | SurgiPDF (`balanced`) | SurgiPDF (`max`) | QPDF (`pikepdf`) | Ghostscript (`/printer`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `cad_vectors_bloat.pdf` | 23.8K | 1.0K (95.7%) | 1.0K (95.8%) | 9.0K (62.2%) | 8.2K (65.6%) |
-| `duplicates_and_icc.pdf` | 543.7K | 7.5K (98.6%) | 6.9K (98.7%) | 383.4K (29.5%) | 66.3K (87.8%) |
-| `embedded_font_doc.pdf` | 572.3K | 26.8K (95.3%) | 26.8K (95.3%) | 561.0K (2.0%) | 19.9K (96.5%) |
-| `false_rgb_scan.pdf` | 272.0K | 7.9K (97.1%) | 7.9K (97.1%) | 272.1K (-0.0%) | 276.6K (-1.7%) |
-| `healthy_optimal.pdf` | 26.1K | 26.1K (0.0%) | 26.1K (0.0%) | 26.1K (0.0%) | 30.6K (-17.3%) |
-| `legacy_codecs.pdf` | 124.7K | 4.2K (96.6%) | 4.1K (96.7%) | 86.7K (30.5%) | 26.2K (79.0%) |
-| `mixed_mrc_scan.pdf` | 1360.7K | 235.3K (82.7%) | 179.3K (86.8%) | 1313.0K (3.5%) | 132.3K (90.3%) |
-| `oversampled_photo.pdf` | 291.4K | 85.2K (70.8%) | 53.0K (81.8%) | 291.4K (-0.0%) | 467.9K (-60.6%) |
-| `transparent_smask.pdf` | 283.2K | 14.6K (94.8%) | 13.6K (95.2%) | 261.8K (7.6%) | 130.2K (54.0%) |
-| `ui_diagram_flat.pdf` | 900.7K | 1.3K (99.9%) | 1.3K (99.9%) | 5.7K (99.4%) | 10.0K (98.9%) |
+| `cad_vectors_bloat.pdf` | 23.8K | 1.0K (95.7%, 67.7 dB, 1.0000) | 1.0K (95.8%, 59.8 dB, 1.0000) | 9.0K (62.2%, inf, 1.0000) | 8.2K (65.6%, inf, 1.0000) |
+| `duplicates_and_icc.pdf` | 543.7K | 7.5K (98.6%, 53.0 dB, 0.9980) | 6.9K (98.7%, 52.5 dB, 0.9978) | 383.4K (29.5%, inf, 1.0000) | 66.3K (87.8%, inf, 1.0000) |
+| `embedded_font_doc.pdf` | 572.3K | 26.8K (95.3%, inf, 1.0000) | 26.8K (95.3%, inf, 1.0000) | 561.0K (2.0%, inf, 1.0000) | 19.9K (96.5%, 73.6 dB, 1.0000) |
+| `false_rgb_scan.pdf` | 272.0K | 7.9K (97.1%, 57.9 dB, 1.0000) | 7.9K (97.1%, 57.9 dB, 1.0000) | 272.1K (-0.0%, inf, 1.0000) | 276.6K (-1.7%, inf, 1.0000) |
+| `healthy_optimal.pdf` | 26.1K | 26.1K (0.0%, inf, 1.0000) | 26.1K (0.0%, inf, 1.0000) | 26.1K (0.0%, inf, 1.0000) | 30.6K (-17.3%, inf, 1.0000) |
+| `legacy_codecs.pdf` | 124.7K | 4.2K (96.6%, 56.0 dB, 0.9994) | 4.1K (96.7%, 55.9 dB, 0.9994) | 86.7K (30.5%, inf, 1.0000) | 26.2K (79.0%, inf, 1.0000) |
+| `mixed_mrc_scan.pdf` | 1360.7K | 235.3K (82.7%, 48.0 dB, 0.9972) | 179.3K (86.8%, 39.8 dB, 0.9977) | 1313.0K (3.5%, inf, 1.0000) | 132.3K (90.3%, 42.7 dB, 0.9958) |
+| `oversampled_photo.pdf` | 291.4K | 85.2K (70.8%, 55.7 dB, 0.9997) | 53.0K (81.8%, 54.5 dB, 0.9996) | 291.4K (-0.0%, inf, 1.0000) | 467.9K (-60.6%, 55.8 dB, 0.9996) |
+| `transparent_smask.pdf` | 283.2K | 14.6K (94.8%, 55.0 dB, 0.9989) | 13.6K (95.2%, 53.8 dB, 0.9987) | 261.8K (7.6%, inf, 1.0000) | 130.2K (54.0%, inf, 1.0000) |
+| `ui_diagram_flat.pdf` | 900.7K | 1.3K (99.9%, inf, 1.0000) | 1.3K (99.9%, inf, 1.0000) | 5.7K (99.4%, inf, 1.0000) | 10.0K (98.9%, inf, 1.0000) |
 
