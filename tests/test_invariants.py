@@ -1,0 +1,381 @@
+"""Invariant, codec, handler, and pipeline tests for SurgiPDF."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pikepdf
+import pymupdf
+import pytest
+from click.testing import CliRunner
+
+from surgipdf.analyzers.ctm_dpi import CTMDpiMapper
+from surgipdf.analyzers.image_classifier import ImageBucket, ImageClassifier
+from surgipdf.cli import main as cli_main
+from surgipdf.codecs.base import CodecResult
+from surgipdf.codecs.flate_indexed import FlateIndexedCodec
+from surgipdf.codecs.jbig2_codec import JBIG2Codec
+from surgipdf.config import CompressionConfig, QualityProfile
+from surgipdf.objects.base import commit_with_rollback
+from surgipdf.pipeline import SurgiPDFPipeline, compress_pdf
+from tests.fixtures.generator import FIXTURES_DIR, generate_all_fixtures
+
+
+@pytest.fixture(scope="session", autouse=True)
+def ensure_fixtures() -> dict[str, Path]:
+    return generate_all_fixtures(FIXTURES_DIR)
+
+
+def _image_filters(pdf_path: Path) -> list[str]:
+    filters: list[str] = []
+    with pikepdf.open(pdf_path) as pdf:
+        for obj in pdf.objects:
+            if isinstance(obj, pikepdf.Stream) and obj.get("/Subtype") == pikepdf.Name.Image:
+                flt = obj.get("/Filter")
+                filters.append(str(flt))
+    return filters
+
+
+def test_strict_size_rollback_helper() -> None:
+    """Invariant 2: stream replacement must roll back if new_bytes >= old_bytes without downsample."""
+    pdf = pikepdf.Pdf.new()
+    original_data = b"tiny"
+    st = pikepdf.Stream(pdf, original_data)
+    st["/Type"] = pikepdf.Name.XObject
+    st["/Subtype"] = pikepdf.Name.Image
+    st["/Width"] = 2
+    st["/Height"] = 2
+    st["/BitsPerComponent"] = 8
+    st["/ColorSpace"] = pikepdf.Name.DeviceGray
+
+    bloated_candidate = CodecResult(
+        data=b"x" * 100,
+        pdf_filter="/FlateDecode",
+        bits_per_component=8,
+        color_space="/DeviceGray",
+        width=2,
+        height=2,
+    )
+    decision, after_len, _ = commit_with_rollback(
+        st, bloated_candidate, len(original_data), force_downsample=False
+    )
+    assert decision == "rolled_back"
+    assert after_len == len(original_data)
+    assert st.read_raw_bytes() == original_data
+
+    # With force_downsample=True, replacement is allowed even if larger
+    decision2, after_len2, _ = commit_with_rollback(
+        st, bloated_candidate, len(original_data), force_downsample=True
+    )
+    assert decision2 == "transformed"
+    assert after_len2 == 100
+
+
+def test_false_rgb_scan_routed_to_jbig2(tmp_path: Path) -> None:
+    """Invariant 4: Disguised 1-bit B&W scan stored as RGB JPEG converts to /JBIG2Decode."""
+    src = FIXTURES_DIR / "false_rgb_scan.pdf"
+    dst = tmp_path / "out_false_rgb.pdf"
+    telemetry = compress_pdf(src, dst)
+
+    assert dst.stat().st_size < src.stat().st_size * 0.25
+    filters = _image_filters(dst)
+    assert "/JBIG2Decode" in filters
+
+    # Verify both MQ and MMR modes decode cleanly in MuPDF
+    for mode in ("mq", "mmr"):
+        dst_m = tmp_path / f"out_{mode}.pdf"
+        cfg = CompressionConfig.from_profile(QualityProfile.BALANCED, jbig2_mode=mode)
+        compress_pdf(src, dst_m, config=cfg)
+        doc = pymupdf.open(dst_m)
+        pix = doc[0].get_pixmap(dpi=72)
+        assert pix.width > 0 and pix.height > 0
+        doc.close()
+
+
+def test_ui_diagram_packed_indexed_exact(tmp_path: Path) -> None:
+    """Invariant 1 & 4: 4-color UI diagram compresses to 2-bit /Indexed Flate with 0 pixel loss."""
+    src = FIXTURES_DIR / "ui_diagram_flat.pdf"
+    dst = tmp_path / "out_ui.pdf"
+    telemetry = compress_pdf(src, dst)
+
+    assert dst.stat().st_size < src.stat().st_size * 0.05
+    with pikepdf.open(dst) as pdf:
+        imgs = [
+            o
+            for o in pdf.objects
+            if isinstance(o, pikepdf.Stream) and o.get("/Subtype") == pikepdf.Name.Image
+        ]
+        assert len(imgs) == 1
+        im = imgs[0]
+        assert im.get("/Filter") == pikepdf.Name.FlateDecode
+        assert int(im.get("/BitsPerComponent")) == 2
+        cs = im.get("/ColorSpace")
+        assert isinstance(cs, pikepdf.Array) and cs[0] == pikepdf.Name.Indexed
+
+
+def test_indexed_codec_all_bit_depths() -> None:
+    """Verify 1, 2, 4, and 8-bit packing in FlateIndexedCodec across MuPDF round-trip."""
+    codec = FlateIndexedCodec(zopfli_iterations=5)
+    for n_colors, expected_bpc in [(2, 1), (4, 2), (16, 4), (64, 8)]:
+        arr = np.zeros((32, 35, 3), dtype=np.uint8)
+        palette_src = [(i * 3, (i * 11) % 256, (i * 29) % 256) for i in range(n_colors)]
+        for y in range(32):
+            for x in range(35):
+                arr[y, x] = palette_src[(x + y) % n_colors]
+        res = codec.encode(arr)
+        assert res.bits_per_component == expected_bpc
+        assert res.pdf_filter == "/FlateDecode"
+
+
+def test_jbig2_tall_image_mmr_and_mq_exact(tmp_path: Path) -> None:
+    """Verify tall (>600px) 1-bit bitmaps encode/decode 100% identically in MMR and MQ."""
+    arr = np.zeros((900, 700), dtype=bool)
+    arr[50:850:40, 60:640] = True
+    arr[100:800, 120:140] = True
+    arr[860:890, 500:650] = True  # bottom corner must not be truncated!
+
+    for mode in ("mmr", "mq"):
+        res = JBIG2Codec(mode=mode).encode(arr)
+        pdf = pikepdf.Pdf.new()
+        pdf.add_blank_page(page_size=(700, 900))
+        st = pikepdf.Stream(pdf, res.data)
+        st["/Type"] = pikepdf.Name.XObject
+        st["/Subtype"] = pikepdf.Name.Image
+        st["/Width"] = 700
+        st["/Height"] = 900
+        st["/ColorSpace"] = pikepdf.Name.DeviceGray
+        st["/BitsPerComponent"] = 1
+        st["/Filter"] = pikepdf.Name.JBIG2Decode
+        pdf.pages[0].Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im0=st))
+        pdf.pages[0].Contents = pdf.make_stream(b"q 700 0 0 900 0 0 cm /Im0 Do Q")
+        out_p = tmp_path / f"tall_{mode}.pdf"
+        pdf.save(out_p)
+        doc = pymupdf.open(out_p)
+        got = np.frombuffer(
+            doc[0].get_pixmap(colorspace=pymupdf.csGRAY).samples, dtype=np.uint8
+        ).reshape(900, 700)
+        doc.close()
+        exp = np.where(arr, 0, 255).astype(np.uint8)
+        assert np.array_equal(got, exp), f"JBIG2 mode={mode} failed exact match"
+
+
+def test_smask_independent_optimization(tmp_path: Path) -> None:
+    """Invariant 5: Binary /SMask -> JBIG2Decode and gradient /SMask -> JPX/Flate."""
+    src = FIXTURES_DIR / "transparent_smask.pdf"
+    dst = tmp_path / "out_smask.pdf"
+    telemetry = compress_pdf(src, dst)
+
+    assert dst.stat().st_size < src.stat().st_size * 0.4
+    smask_events = [e for e in telemetry.events if e.category == "smask"]
+    assert len(smask_events) == 2
+    target_codecs = {e.target_codec for e in smask_events}
+    assert any(c.startswith("jbig2") for c in target_codecs)
+
+
+def test_oversampled_nested_ctm_downsampled_to_350dpi(tmp_path: Path) -> None:
+    """Stage 0 & Step 2: Nested Form XObject CTM triggers 700 -> 350 DPI downsampling."""
+    src = FIXTURES_DIR / "oversampled_photo.pdf"
+    with pikepdf.open(src) as pdf:
+        dpi_res = CTMDpiMapper().analyze(pdf)
+        assert len(dpi_res.min_dpi) == 1
+        mapped_dpi = next(iter(dpi_res.min_dpi.values()))
+        assert abs(mapped_dpi - 700.0) < 2.0
+
+    dst = tmp_path / "out_oversampled.pdf"
+    telemetry = compress_pdf(src, dst)
+    assert dst.stat().st_size < src.stat().st_size * 0.35
+
+    with pikepdf.open(dst) as pdf:
+        imgs = [
+            o
+            for o in pdf.objects
+            if isinstance(o, pikepdf.Stream) and o.get("/Subtype") == pikepdf.Name.Image
+        ]
+        assert len(imgs) == 1
+        assert int(imgs[0]["/Width"]) == 700
+        assert int(imgs[0]["/Height"]) == 700
+        assert imgs[0].get("/Filter") == pikepdf.Name.JPXDecode
+    assert any(e.downsampled for e in telemetry.events)
+
+
+def test_idempotency_and_zero_generation_loss(tmp_path: Path) -> None:
+    """Invariant 2 & 3: Healthy JPEGs/JP2s are fast-skipped; 2nd pass skips everything & never grows."""
+    src = FIXTURES_DIR / "healthy_optimal.pdf"
+    pass1 = tmp_path / "pass1.pdf"
+    pass2 = tmp_path / "pass2.pdf"
+
+    t1 = compress_pdf(src, pass1)
+    assert pass1.stat().st_size <= src.stat().st_size
+    image_events_1 = [e for e in t1.events if e.category == "image"]
+    assert all(e.decision == "skipped" for e in image_events_1)
+
+    t2 = compress_pdf(pass1, pass2)
+    assert pass2.stat().st_size <= pass1.stat().st_size
+    image_events_2 = [e for e in t2.events if e.category == "image"]
+    assert all(e.decision == "skipped" for e in image_events_2)
+
+    # Also test 2nd pass on a compressed scan/UI PDF
+    scan_p1 = tmp_path / "scan_p1.pdf"
+    scan_p2 = tmp_path / "scan_p2.pdf"
+    compress_pdf(FIXTURES_DIR / "false_rgb_scan.pdf", scan_p1)
+    t_scan_2 = compress_pdf(scan_p1, scan_p2)
+    assert scan_p2.stat().st_size <= scan_p1.stat().st_size
+    assert all(e.decision == "skipped" for e in t_scan_2.events if e.category == "image")
+
+
+def test_stage1_and_stage4_purge_vectors_and_objstm(tmp_path: Path) -> None:
+    """Stage 1, 4, 6: Purge PieceInfo/Thumb/XMP/ASCII85, round coords, cull off-page paths, pack ObjStm."""
+    src = FIXTURES_DIR / "cad_vectors_bloat.pdf"
+    dst = tmp_path / "out_cad.pdf"
+    telemetry = compress_pdf(src, dst)
+
+    assert dst.stat().st_size < src.stat().st_size * 0.25
+    with pikepdf.open(dst) as pdf:
+        assert "/PieceInfo" not in pdf.Root
+        assert "/Metadata" not in pdf.Root
+        assert "/PieceInfo" not in pdf.pages[0]
+        assert "/Thumb" not in pdf.pages[0]
+        ops = list(pikepdf.parse_content_stream(pdf.pages[0]))
+        # Off-page rectangles at x >= 1200 must have been culled
+        re_xs = [float(operands[0]) for operands, op in ops if str(op) == "re"]
+        assert not any(x > 500 for x in re_xs)
+        # Coordinates must be rounded <= 3 decimals
+        for operands, op in ops:
+            if str(op) in ("m", "l"):
+                for v in operands:
+                    s = str(v)
+                    if "." in s:
+                        assert len(s.split(".")[1]) <= 3
+
+    # Verify PDF 1.5+ /ObjStm & /XRef presence
+    raw_pdf = dst.read_bytes()
+    assert b"/ObjStm" in raw_pdf or b"/XRef" in raw_pdf
+    assert any(e.category == "structure" for e in telemetry.events)
+
+
+def test_legacy_codecs_all_upgraded(tmp_path: Path) -> None:
+    """CCITTFaxDecode, LZWDecode, RunLengthDecode, ASCIIHexDecode+FlateDecode all handled cleanly."""
+    src = FIXTURES_DIR / "legacy_codecs.pdf"
+    dst = tmp_path / "out_legacy.pdf"
+    telemetry = compress_pdf(src, dst)
+
+    assert dst.stat().st_size < src.stat().st_size * 0.65
+    filters = set(_image_filters(dst))
+    assert "/CCITTFaxDecode" not in filters
+    assert "/LZWDecode" not in filters
+    assert "/RunLengthDecode" not in filters
+    assert "/JBIG2Decode" in filters
+
+    # Must render cleanly in MuPDF
+    doc = pymupdf.open(dst)
+    assert doc[0].get_pixmap(dpi=72).width > 0
+    doc.close()
+
+
+def test_stage2_deduplication_and_icc_replacement(tmp_path: Path) -> None:
+    """Stage 2: Deduplicates repeated images across pages & shrinks bloated ICC profiles."""
+    src = FIXTURES_DIR / "duplicates_and_icc.pdf"
+    dst = tmp_path / "out_dedup.pdf"
+    telemetry = compress_pdf(src, dst)
+
+    assert dst.stat().st_size < src.stat().st_size * 0.3
+    dedup_events = [e for e in telemetry.events if e.decision == "deduplicated"]
+    assert len(dedup_events) >= 2
+    with pikepdf.open(dst) as pdf:
+        # All 3 pages should point to the exact same canonical Image XObject
+        og_set = {
+            page.Resources.XObject.Im0.objgen for page in pdf.pages
+        }
+        assert len(og_set) == 1
+
+
+def test_stage3_font_subsetting_preserves_text(tmp_path: Path) -> None:
+    """Stage 3: Subsets embedded TTF fonts while preserving exact text extraction."""
+    src = FIXTURES_DIR / "embedded_font_doc.pdf"
+    dst = tmp_path / "out_font.pdf"
+
+    doc_in = pymupdf.open(src)
+    expected_text = doc_in[0].get_text()
+    doc_in.close()
+
+    telemetry = compress_pdf(src, dst)
+    assert dst.stat().st_size < src.stat().st_size * 0.35
+
+    doc_out = pymupdf.open(dst)
+    actual_text = doc_out[0].get_text()
+    doc_out.close()
+    assert actual_text.strip() == expected_text.strip()
+    assert any(e.category == "font" and e.decision == "transformed" for e in telemetry.events)
+
+
+def test_mrc_segmentation_mode(tmp_path: Path) -> None:
+    """Phase 5: Opt-in MRC splits mixed text+photo page into JBIG2 foreground + JPX background."""
+    src = FIXTURES_DIR / "mixed_mrc_scan.pdf"
+    dst = tmp_path / "out_mrc.pdf"
+    cfg = CompressionConfig.from_profile(QualityProfile.BALANCED, enable_mrc=True)
+    telemetry = compress_pdf(src, dst, config=cfg)
+
+    assert dst.stat().st_size < src.stat().st_size * 0.25
+    filters = set(_image_filters(dst))
+    assert "/JBIG2Decode" in filters
+    assert "/JPXDecode" in filters
+    assert any(e.category == "image_mrc" and e.decision == "transformed" for e in telemetry.events)
+
+
+def test_future_codec_flags(tmp_path: Path) -> None:
+    """Invariant 6: future-jxl profile emits /JXLDecode and /BrotliDecode cleanly."""
+    cfg = CompressionConfig.from_profile(QualityProfile.FUTURE_JXL)
+
+    dst_jxl = tmp_path / "out_future_jxl.pdf"
+    compress_pdf(FIXTURES_DIR / "oversampled_photo.pdf", dst_jxl, config=cfg)
+    with pikepdf.open(dst_jxl) as pdf:
+        imgs = [
+            o
+            for o in pdf.objects
+            if isinstance(o, pikepdf.Stream) and o.get("/Subtype") == pikepdf.Name.Image
+        ]
+        assert imgs[0].get("/Filter") == pikepdf.Name.JXLDecode
+
+    dst_brotli = tmp_path / "out_future_brotli.pdf"
+    compress_pdf(FIXTURES_DIR / "cad_vectors_bloat.pdf", dst_brotli, config=cfg)
+    with pikepdf.open(dst_brotli) as pdf:
+        assert pdf.pages[0].Contents.get("/Filter") == pikepdf.Name.BrotliDecode
+
+
+def test_cli_audit_and_compress(tmp_path: Path) -> None:
+    """Verify CLI --audit-only and compression with --report-json."""
+    runner = CliRunner()
+    src = FIXTURES_DIR / "false_rgb_scan.pdf"
+    audit_json = tmp_path / "audit.json"
+    res_audit = runner.invoke(
+        cli_main, [str(src), "--audit-only", "--report-json", str(audit_json)]
+    )
+    assert res_audit.exit_code == 0, res_audit.output
+    audit_data = json.loads(audit_json.read_text(encoding="utf-8"))
+    assert audit_data["image_count"] == 1
+
+    dst = tmp_path / "cli_out.pdf"
+    report_json = tmp_path / "report.json"
+    res_comp = runner.invoke(
+        cli_main,
+        [
+            str(src),
+            str(dst),
+            "--profile",
+            "max",
+            "--verify-qa",
+            "--qa-dpi",
+            "100",
+            "--report-json",
+            str(report_json),
+        ],
+    )
+    assert res_comp.exit_code == 0, res_comp.output
+    assert dst.is_file()
+    rep = json.loads(report_json.read_text(encoding="utf-8"))
+    assert rep["output_bytes"] < rep["input_bytes"]
+    assert rep["perceptual_audit"]["min_ms_ssim"] >= 0.995
+

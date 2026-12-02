@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "surgipdf"
+version = "0.1.0"
+description = "Surgical content-aware PDF compression library optimizing rasters, masks, vectors, fonts, ICC profiles, and PDF structure."
+readme = "architectural_plan_surgical_pdf_compression_library.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pikepdf>=9.0",
+    "pymupdf>=1.24",
+    "fonttools>=4.50",
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "opencv-python-headless>=4.9",
+    "zopfli>=0.2",
+    "scikit-image>=0.22",
+    "click>=8.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+future = [
+    "brotli>=1.1",
+    "pillow-jxl-plugin>=1.2",
+]
+
+[project.scripts]
+surgipdf = "surgipdf.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["surgipdf*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
