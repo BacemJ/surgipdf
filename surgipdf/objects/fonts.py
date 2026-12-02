@@ -349,8 +349,10 @@ class FontOptimizer:
         # Note: retain_gids=True preserves all CID->GID and simple font glyph mappings!
         opts = fontTools.subset.Options(
             retain_gids=True,
-            drop_tables=["DSIG", "hdmx", "VDMX", "LTSH", "PCLT", "kern"],
-            layout_features=["*"],
+            drop_tables=[
+                "DSIG", "hdmx", "VDMX", "LTSH", "PCLT", "kern",
+                "GPOS", "GSUB", "GDEF", "name", "JSTF", "meta", "gasp",
+            ],
             notdef_outline=True,
         )
         subsetter = fontTools.subset.Subsetter(options=opts)

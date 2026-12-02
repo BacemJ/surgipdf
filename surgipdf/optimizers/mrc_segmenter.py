@@ -121,8 +121,8 @@ class MRCSegmenter:
             mean_fg = np.mean(pixels[fg_mask], axis=0).astype(np.uint8)
             fg_only[~fg_mask] = mean_fg
             fg_codec = JP2Codec(
-                target_psnr_db=max(44.0, ctx.config.target_psnr_db + 1.5),
-                target_ms_ssim=max(0.996, ctx.config.target_ms_ssim),
+                target_psnr_db=max(42.0, ctx.config.target_psnr_db),
+                verify_quality=False,
             )
             fg_color_res = fg_codec.encode(fg_only)
             est_total += len(fg_color_res.data)
@@ -130,6 +130,11 @@ class MRCSegmenter:
             fg_color_res = None
 
         if est_total >= raw_len and new_shape is None:
+            return None
+
+        # Only apply MRC if it achieves a net size gain over a single JPXDecode stream
+        single_jpx = ctx.jp2.encode(pixels)
+        if est_total >= len(single_jpx.data):
             return None
 
         # Construct Background & Foreground Image XObjects
