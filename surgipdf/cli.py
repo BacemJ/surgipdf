@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import sys
 from pathlib import Path
 
 import click
 
+from surgipdf.batch import BatchItemResult, run_batch
 from surgipdf.config import CompressionConfig, QualityProfile
 from surgipdf.pipeline import SurgiPDFPipeline
+from surgipdf.windows_menu import install_context_menu, uninstall_context_menu
 
 
 def _fmt_bytes(n: int) -> str:
@@ -21,7 +24,7 @@ def _fmt_bytes(n: int) -> str:
 
 
 @click.command(context_settings={"help_option_names": ["-h", "--help"]})
-@click.argument("input_pdf", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.argument("input_pdf", required=False, type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.argument("output_pdf", required=False, type=click.Path(dir_okay=False, path_type=Path))
 @click.option(
     "--profile",
@@ -29,6 +32,39 @@ def _fmt_bytes(n: int) -> str:
     default=QualityProfile.BALANCED.value,
     show_default=True,
     help="Compression quality/density profile.",
+)
+@click.option(
+    "--batch",
+    "batch_target",
+    type=str,
+    default=None,
+    help="Compress a PDF file or recursively compress a folder/subfolders using -surgiPDF-<profile> suffix.",
+)
+@click.option(
+    "--suffix",
+    default="-surgiPDF-{profile}",
+    show_default=True,
+    help="Output stem suffix template used in --batch mode.",
+)
+@click.option(
+    "--pause/--no-pause",
+    default=False,
+    show_default=True,
+    help="Wait for Enter before exiting after --batch completes (useful from Windows Explorer).",
+)
+@click.option(
+    "--install-context-menu",
+    "install_flag",
+    is_flag=True,
+    default=False,
+    help="Register `SurgiPDF > max, balanced` in Windows 11 Explorer right-click menu (HKCU).",
+)
+@click.option(
+    "--uninstall-context-menu",
+    "uninstall_flag",
+    is_flag=True,
+    default=False,
+    help="Remove SurgiPDF entries from Windows 11 Explorer right-click menu (HKCU).",
 )
 @click.option(
     "--max-dpi",
@@ -77,9 +113,14 @@ def _fmt_bytes(n: int) -> str:
 @click.option("--no-vectors", is_flag=True, default=False, help="Skip Stage 4 vector cleanup.")
 @click.option("--no-dedup", is_flag=True, default=False, help="Skip Stage 2 SHA-256 deduplication.")
 def main(
-    input_pdf: Path,
+    input_pdf: Path | None,
     output_pdf: Path | None,
     profile: str,
+    batch_target: str | None,
+    suffix: str,
+    pause: bool,
+    install_flag: bool,
+    uninstall_flag: bool,
     max_dpi: float | None,
     mrc: bool | None,
     jbig2_mode: str,
@@ -91,7 +132,32 @@ def main(
     no_vectors: bool,
     no_dedup: bool,
 ) -> None:
-    """Surgically compress INPUT_PDF to OUTPUT_PDF without perceptible visual loss."""
+    """Surgically compress INPUT_PDF to OUTPUT_PDF, or run batch/Windows Explorer mode."""
+    if install_flag:
+        keys = install_context_menu()
+        click.echo("Registered SurgiPDF Windows context menu entries:")
+        for k in keys:
+            click.echo(f"  - {k}")
+        return
+
+    if uninstall_flag:
+        removed = uninstall_context_menu()
+        if removed:
+            click.echo("Removed SurgiPDF Windows context menu entries:")
+            for k in removed:
+                click.echo(f"  - {k}")
+        else:
+            click.echo("No SurgiPDF Windows context menu entries found.")
+        return
+
+    if batch_target is not None:
+        _handle_batch(batch_target, profile, suffix, verify_qa, pause)
+        return
+
+    if input_pdf is None:
+        click.echo("Error: INPUT_PDF (or --batch / --install-context-menu) is required.", err=True)
+        sys.exit(2)
+
     overrides: dict[str, object] = {
         "jbig2_mode": jbig2_mode.lower(),
         "verify_perceptual": verify_qa,
@@ -150,6 +216,60 @@ def main(
         )
 
 
-if __name__ == "__main__":
-    main()
+def _handle_batch(
+    batch_target: str,
+    profile: str,
+    suffix: str,
+    verify_qa: bool,
+    pause: bool,
+) -> None:
+    click.echo(f"SurgiPDF [{profile}] scanning: {batch_target}")
 
+    def _on_progress(idx: int, total: int, item: BatchItemResult) -> None:
+        if item.success:
+            saved = (
+                (1.0 - item.output_bytes / item.input_bytes) * 100.0
+                if item.input_bytes > 0
+                else 0.0
+            )
+            click.echo(
+                f"[{idx}/{total}] {item.source.name} -> {item.output.name} "
+                f"({_fmt_bytes(item.input_bytes)} -> {_fmt_bytes(item.output_bytes)}, {saved:.1f}% saved)"
+            )
+        else:
+            click.echo(f"[{idx}/{total}] FAILED {item.source}: {item.error}", err=True)
+
+    summary = run_batch(
+        batch_target,
+        profile=profile,
+        suffix_template=suffix,
+        verify_qa=verify_qa,
+        on_progress=_on_progress,
+    )
+
+    if not summary.items:
+        click.echo("No eligible PDF files found.")
+    else:
+        pct = (
+            (1.0 - summary.total_output_bytes / summary.total_input_bytes) * 100.0
+            if summary.total_input_bytes > 0
+            else 0.0
+        )
+        click.echo(
+            f"\nDone: {summary.succeeded} succeeded, {summary.failed} failed | "
+            f"Total: {_fmt_bytes(summary.total_input_bytes)} -> "
+            f"{_fmt_bytes(summary.total_output_bytes)} ({pct:.1f}% saved)"
+        )
+
+    if pause:
+        try:
+            input("\nPress Enter to close...")
+        except EOFError:
+            pass
+    if summary.failed > 0:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    main()

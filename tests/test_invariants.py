@@ -420,3 +420,33 @@ def test_cli_audit_and_compress(tmp_path: Path) -> None:
     assert rep["output_bytes"] < rep["input_bytes"]
     assert rep["perceptual_audit"]["min_ms_ssim"] >= 0.995
 
+
+def test_batch_folder_recursive_and_suffixes(tmp_path: Path) -> None:
+    """Verify --batch processes file or folder+subfolders and skips already-processed outputs."""
+    import shutil
+    from surgipdf.batch import collect_pdfs, normalize_explorer_path
+
+    # Explorer path normalization handles trailing space/quote quirks
+    assert normalize_explorer_path(f'"{tmp_path} "') == tmp_path
+
+    root = tmp_path / "docs"
+    sub = root / "nested"
+    sub.mkdir(parents=True)
+    shutil.copy2(SOURCE_PDFS_DIR / "cad_vectors_bloat.pdf", root / "a.pdf")
+    shutil.copy2(SOURCE_PDFS_DIR / "false_rgb_scan.pdf", sub / "b.pdf")
+
+    runner = CliRunner()
+    res = runner.invoke(cli_main, ["--batch", f"{root} ", "--profile", "balanced", "--no-pause"])
+    assert res.exit_code == 0, res.output
+    assert (root / "a-surgiPDF-balanced.pdf").is_file()
+    assert (sub / "b-surgiPDF-balanced.pdf").is_file()
+
+    # Running a second time (e.g. max) must skip -surgiPDF-balanced outputs and process originals only
+    assert [p.name for p in collect_pdfs(root)] == ["a.pdf", "b.pdf"]
+    res2 = runner.invoke(cli_main, ["--batch", str(root), "--profile", "max", "--no-pause"])
+    assert res2.exit_code == 0, res2.output
+    assert (root / "a-surgiPDF-max.pdf").is_file()
+    assert (sub / "b-surgiPDF-max.pdf").is_file()
+    assert not (root / "a-surgiPDF-balanced-surgiPDF-max.pdf").exists()
+
+
