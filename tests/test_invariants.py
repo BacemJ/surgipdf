@@ -470,4 +470,37 @@ def test_frozen_zero_arg_registers_context_menu(monkeypatch: pytest.MonkeyPatch)
     assert "SurgiPDF portable setup complete!" in res.output
 
 
+def test_deduplicator_skips_hashing_unique_buckets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify GlobalDeduplicator only hashes streams when (kind, Length, Width, Height) collide."""
+    import surgipdf.optimizers.deduplicator as dedup_mod
+
+    pdf = pikepdf.Pdf.new()
+    pdf.add_blank_page(page_size=(100, 100))
+    im1 = pikepdf.Stream(pdf, b"\x01" * 10)
+    im1["/Type"] = pikepdf.Name.XObject
+    im1["/Subtype"] = pikepdf.Name.Image
+    im1["/Width"] = 2
+    im1["/Height"] = 5
+    im2 = pikepdf.Stream(pdf, b"\x02" * 12)
+    im2["/Type"] = pikepdf.Name.XObject
+    im2["/Subtype"] = pikepdf.Name.Image
+    im2["/Width"] = 3
+    im2["/Height"] = 4
+    pdf.pages[0].Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(A=im1, B=im2))
+
+    calls = 0
+    orig_fp = dedup_mod._stream_fingerprint
+
+    def counting_fp(s: pikepdf.Stream) -> str:
+        nonlocal calls
+        calls += 1
+        return orig_fp(s)
+
+    monkeypatch.setattr(dedup_mod, "_stream_fingerprint", counting_fp)
+    events = dedup_mod.GlobalDeduplicator(CompressionConfig()).deduplicate(pdf)
+    assert events == []
+    assert calls == 0
+
+
+
 

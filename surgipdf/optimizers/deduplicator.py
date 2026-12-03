@@ -60,8 +60,24 @@ def _canonical_obj_repr(obj: Any, depth: int = 0) -> str:
     return str(obj)
 
 
+def _bucket_key(stream: pikepdf.Stream, kind: str) -> tuple[Any, ...]:
+    """Cheap metadata key (no stream-byte read) used to skip hashing unique streams."""
+    try:
+        length = int(stream.get("/Length", -1))
+    except Exception:
+        length = -1
+    if kind == "Image":
+        return (
+            "Image",
+            length,
+            int(stream.get("/Width", 0)),
+            int(stream.get("/Height", 0)),
+        )
+    return ("Form", length)
+
+
 class GlobalDeduplicator:
-    """Deduplicates identical Image and Form XObjects across pages by SHA-256."""
+    """Deduplicates identical Image and Form XObjects across pages (bucketed before SHA-256)."""
 
     def __init__(self, config: CompressionConfig) -> None:
         self.config = config
@@ -71,9 +87,53 @@ class GlobalDeduplicator:
         if not self.config.enable_deduplication:
             return events
 
-        canonical_images: dict[str, pikepdf.Stream] = {}
-        canonical_forms: dict[str, pikepdf.Stream] = {}
+        # Bucket first-seen stream per (kind, /Length, /Width, /Height); hash only on collision
+        bucket_first: dict[tuple[Any, ...], pikepdf.Stream] = {}
+        bucket_hashed: set[tuple[Any, ...]] = set()
+        canonical_by_fp: dict[tuple[str, str], pikepdf.Stream] = {}
         deduped_og: set[tuple[int, int]] = set()
+
+        def _check_and_dedup(
+            xobjs: pikepdf.Dictionary,
+            key: Any,
+            obj: pikepdf.Stream,
+            kind: str,
+        ) -> None:
+            og = obj.objgen
+            bkey = _bucket_key(obj, kind)
+            first = bucket_first.get(bkey)
+            if first is None:
+                bucket_first[bkey] = obj
+                return
+            if first.objgen == og and bkey not in bucket_hashed:
+                return
+
+            if bkey not in bucket_hashed:
+                bucket_hashed.add(bkey)
+                first_fp = _stream_fingerprint(first)
+                canonical_by_fp[(kind, first_fp)] = first
+
+            fp = _stream_fingerprint(obj)
+            canon = canonical_by_fp.get((kind, fp))
+            if canon is not None and canon.objgen != og:
+                xobjs[key] = canon
+                if og not in deduped_og:
+                    deduped_og.add(og)
+                    source_fmt = "ImageXObject" if kind == "Image" else "FormXObject"
+                    events.append(
+                        ObjectEvent(
+                            object_id=f"{og[0]}:{og[1]}",
+                            category="deduplication",
+                            source_format=source_fmt,
+                            target_codec="deduplicated",
+                            decision="deduplicated",
+                            bytes_before=len(obj.read_raw_bytes()),
+                            bytes_after=0,
+                            reason=f"SHA-256 match with {canon.objgen}",
+                        )
+                    )
+            else:
+                canonical_by_fp[(kind, fp)] = obj
 
         def process_xobjects(res: Any, visited_forms: set[tuple[int, int]]) -> None:
             if not isinstance(res, pikepdf.Dictionary):
@@ -90,49 +150,12 @@ class GlobalDeduplicator:
                 subtype = obj.get("/Subtype")
 
                 if subtype == pikepdf.Name.Image:
-                    fp = _stream_fingerprint(obj)
-                    if fp in canonical_images and canonical_images[fp].objgen != og:
-                        xobjs[key] = canonical_images[fp]
-                        if og not in deduped_og:
-                            deduped_og.add(og)
-                            events.append(
-                                ObjectEvent(
-                                    object_id=f"{og[0]}:{og[1]}",
-                                    category="deduplication",
-                                    source_format="ImageXObject",
-                                    target_codec="deduplicated",
-                                    decision="deduplicated",
-                                    bytes_before=len(obj.read_raw_bytes()),
-                                    bytes_after=0,
-                                    reason=f"SHA-256 match with {canonical_images[fp].objgen}",
-                                )
-                            )
-                    else:
-                        canonical_images[fp] = obj
-
+                    _check_and_dedup(xobjs, key, obj, "Image")
                 elif subtype == pikepdf.Name.Form:
                     if og not in visited_forms:
                         visited_forms.add(og)
                         process_xobjects(obj.get("/Resources"), visited_forms)
-                    fp = _stream_fingerprint(obj)
-                    if fp in canonical_forms and canonical_forms[fp].objgen != og:
-                        xobjs[key] = canonical_forms[fp]
-                        if og not in deduped_og:
-                            deduped_og.add(og)
-                            events.append(
-                                ObjectEvent(
-                                    object_id=f"{og[0]}:{og[1]}",
-                                    category="deduplication",
-                                    source_format="FormXObject",
-                                    target_codec="deduplicated",
-                                    decision="deduplicated",
-                                    bytes_before=len(obj.read_raw_bytes()),
-                                    bytes_after=0,
-                                    reason=f"SHA-256 match with {canonical_forms[fp].objgen}",
-                                )
-                            )
-                    else:
-                        canonical_forms[fp] = obj
+                    _check_and_dedup(xobjs, key, obj, "Form")
 
         visited_forms: set[tuple[int, int]] = set()
         for page in pdf.pages:
