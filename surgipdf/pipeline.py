@@ -261,26 +261,30 @@ class SurgiPDFPipeline:
                 min_dpi = dpi_result.get_min_dpi(og)
 
                 # Optional MRC check (Phase 5)
-                if mrc is not None and self._eligible_for_mrc(img_stream, min_dpi, ctx):
-                    mrc_res = mrc.try_segment_stream(img_stream, ctx, min_dpi=min_dpi)
-                    if mrc_res is not None:
-                        if mrc_res.downsampled:
-                            any_downsampled = True
-                        events.append(
-                            ObjectEvent(
-                                object_id=mrc_res.object_id,
-                                category=mrc_res.category,
-                                source_format=mrc_res.source_format,
-                                target_codec=mrc_res.target_codec,
-                                decision=mrc_res.decision,
-                                bytes_before=mrc_res.bytes_before,
-                                bytes_after=mrc_res.bytes_after,
-                                reason=mrc_res.reason,
-                                min_dpi=mrc_res.min_dpi,
-                                downsampled=mrc_res.downsampled,
-                            )
+                if mrc is not None:
+                    eligible, mrc_pixels = self._eligible_for_mrc(img_stream, min_dpi, ctx)
+                    if eligible:
+                        mrc_res = mrc.try_segment_stream(
+                            img_stream, ctx, min_dpi=min_dpi, predecoded_pixels=mrc_pixels
                         )
-                        continue
+                        if mrc_res is not None:
+                            if mrc_res.downsampled:
+                                any_downsampled = True
+                            events.append(
+                                ObjectEvent(
+                                    object_id=mrc_res.object_id,
+                                    category=mrc_res.category,
+                                    source_format=mrc_res.source_format,
+                                    target_codec=mrc_res.target_codec,
+                                    decision=mrc_res.decision,
+                                    bytes_before=mrc_res.bytes_before,
+                                    bytes_after=mrc_res.bytes_after,
+                                    reason=mrc_res.reason,
+                                    min_dpi=mrc_res.min_dpi,
+                                    downsampled=mrc_res.downsampled,
+                                )
+                            )
+                            continue
 
                 res = registry.process_image(img_stream, ctx, min_dpi=min_dpi, is_smask=False)
                 if res.downsampled:
@@ -304,23 +308,25 @@ class SurgiPDFPipeline:
 
     def _eligible_for_mrc(
         self, stream: pikepdf.Stream, min_dpi: float | None, ctx: ObjectContext
-    ) -> bool:
+    ) -> tuple[bool, np.ndarray | None]:
         if bool(stream.get("/ImageMask", False)):
-            return False
+            return False, None
         filters = get_filter_chain(stream)
         if filters and filters[-1] == "/JBIG2Decode":
-            return False
+            return False, None
         w = int(stream.get("/Width", 0))
         h = int(stream.get("/Height", 0))
         if min(w, h) < 256:
-            return False
+            return False, None
         if min_dpi is not None and min_dpi < self.config.mrc_min_dpi:
-            return False
+            return False, None
         pixels = decode_image_stream(stream, ctx.mupdf_doc)
         if pixels is None:
-            return False
+            return False, None
         cls_res = ctx.classifier.classify(pixels, is_smask=False, min_dpi=min_dpi)
-        return cls_res.bucket == ImageBucket.MIXED_PAGE_MRC
+        if cls_res.bucket == ImageBucket.MIXED_PAGE_MRC:
+            return True, pixels
+        return False, None
 
     def _run_perceptual_audit(
         self, in_path: Path, out_path: Path

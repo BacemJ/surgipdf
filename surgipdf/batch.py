@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -90,6 +92,31 @@ class BatchSummary:
         return sum(i.output_bytes for i in self.items if i.success)
 
 
+def _compress_one_worker(
+    args: tuple[Path, Path, str, bool],
+) -> BatchItemResult:
+    src, dst, profile_val, verify_qa = args
+    config = CompressionConfig.from_profile(profile_val, verify_perceptual=verify_qa)
+    pipeline = SurgiPDFPipeline(config=config)
+    try:
+        tel = pipeline.compress(src, dst)
+        return BatchItemResult(
+            source=src,
+            output=dst,
+            success=True,
+            input_bytes=tel.input_bytes,
+            output_bytes=tel.output_bytes,
+        )
+    except Exception as exc:
+        return BatchItemResult(
+            source=src,
+            output=dst,
+            success=False,
+            input_bytes=src.stat().st_size if src.exists() else 0,
+            error=str(exc),
+        )
+
+
 def run_batch(
     target: str | Path,
     profile: QualityProfile | str = QualityProfile.BALANCED,
@@ -97,35 +124,41 @@ def run_batch(
     verify_qa: bool = False,
     on_progress: Callable[[int, int, BatchItemResult], None] | None = None,
 ) -> BatchSummary:
-    """Compress a single PDF or all PDFs recursively under a folder."""
+    """Compress a single PDF or all PDFs recursively under a folder (parallel for >=3 files)."""
     norm_target = normalize_explorer_path(target)
     prof = QualityProfile(profile)
-    config = CompressionConfig.from_profile(prof, verify_perceptual=verify_qa)
-    pipeline = SurgiPDFPipeline(config=config)
-
     pdfs = collect_pdfs(norm_target)
     summary = BatchSummary(target=norm_target, profile=prof.value)
     total = len(pdfs)
+    if total == 0:
+        return summary
 
-    for idx, src in enumerate(pdfs, start=1):
-        dst = build_output_path(src, prof, suffix_template=suffix_template)
-        try:
-            tel = pipeline.compress(src, dst)
-            item = BatchItemResult(
-                source=src,
-                output=dst,
-                success=True,
-                input_bytes=tel.input_bytes,
-                output_bytes=tel.output_bytes,
-            )
-        except Exception as exc:
-            item = BatchItemResult(
-                source=src,
-                output=dst,
-                success=False,
-                input_bytes=src.stat().st_size if src.exists() else 0,
-                error=str(exc),
-            )
+    tasks = [
+        (src, build_output_path(src, prof, suffix_template=suffix_template), prof.value, verify_qa)
+        for src in pdfs
+    ]
+
+    if total >= 3:
+        import __main__
+
+        main_file = getattr(__main__, "__file__", None)
+        can_spawn = bool(main_file and os.path.isfile(str(main_file))) or bool(
+            getattr(__import__("sys"), "frozen", False)
+        )
+        if can_spawn:
+            workers = min(total, os.cpu_count() or 4)
+            try:
+                with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+                    for idx, item in enumerate(pool.map(_compress_one_worker, tasks), start=1):
+                        summary.items.append(item)
+                        if on_progress is not None:
+                            on_progress(idx, total, item)
+                return summary
+            except Exception:
+                summary.items.clear()
+
+    for idx, task in enumerate(tasks, start=1):
+        item = _compress_one_worker(task)
         summary.items.append(item)
         if on_progress is not None:
             on_progress(idx, total, item)

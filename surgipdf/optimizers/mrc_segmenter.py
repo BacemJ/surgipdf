@@ -211,25 +211,49 @@ class MRCSegmenter:
                 cov_q = np.rint(layers.coverage * lv) / lv
             a = cov_q[:, :, None]
 
-            def accept(decoded: np.ndarray, a=a) -> bool:
+            def _compose(decoded: np.ndarray, a=a) -> np.ndarray:
                 up = (
                     decoded
                     if decoded.shape[0] == h and decoded.shape[1] == w
                     else cv2.resize(decoded, (w, h), interpolation=cv2.INTER_LINEAR)
                 )
-                comp = np.clip(a * ink + (1.0 - a) * up.astype(np.float32) + 0.5, 0, 255).astype(
+                return np.clip(a * ink + (1.0 - a) * up.astype(np.float32) + 0.5, 0, 255).astype(
                     np.uint8
                 )
-                # Cheap PSNR first: skip the (expensive) MS-SSIM whenever PSNR already fails
+
+            def accept_fast(decoded: np.ndarray, a=a) -> bool:
+                comp = _compose(decoded, a)
                 if compute_psnr_db(rgb, comp) < cfg.target_psnr_db:
                     return False
-                psnr, ssim = _gate_metrics(rgb, comp, gate_factor)
-                return psnr >= cfg.target_psnr_db and ssim >= cfg.target_ms_ssim
+                # Evaluate MS-SSIM at native resolution during bisection; verify upscaled once below
+                return compute_ms_ssim(rgb, comp) >= cfg.target_ms_ssim
 
-            found = ctx.jp2.search_min_bytes(bg_small, accept)
+            found = ctx.jp2.search_min_bytes(
+                bg_small, accept_fast, lo_db=38.0, hi_db=56.0, tol_db=1.5
+            )
             if found is None:
                 continue
             bg_bytes, bg_db = found
+
+            # Single upscaled gate check on converged candidate; bump dB slightly if needed
+            if gate_factor > 1.05:
+                from PIL import Image as _PILImage
+                import io as _io
+
+                for bump in (0.0, 1.0, 2.5, 4.5):
+                    cand_bytes = (
+                        bg_bytes if bump == 0.0 else ctx.jp2.encode_at_db(bg_small, bg_db + bump)
+                    )
+                    dec = np.array(_PILImage.open(_io.BytesIO(cand_bytes)).convert("RGB"))
+                    comp = _compose(dec, a)
+                    up_psnr, up_ssim = _gate_metrics(rgb, comp, gate_factor)
+                    if up_psnr >= cfg.target_psnr_db and up_ssim >= cfg.target_ms_ssim:
+                        bg_bytes = cand_bytes
+                        bg_db = bg_db + bump
+                        break
+                else:
+                    continue
+
             if bits == 1:
                 fg_res = ctx.jbig2.encode(cov_q > 0.5, lossless=True)
                 label = "stencil"
@@ -247,11 +271,12 @@ class MRCSegmenter:
         stream: pikepdf.Stream,
         ctx: ObjectContext,
         min_dpi: float | None = None,
+        predecoded_pixels: np.ndarray | None = None,
     ) -> ObjectResult | None:
         """Attempt MRC segmentation on an Image XObject; returns None to fall back to standard routing."""
         obj_id = f"{stream.objgen[0]}:{stream.objgen[1]}"
         raw_len = len(stream.read_raw_bytes())
-        pixels = decode_image_stream(stream, ctx.mupdf_doc)
+        pixels = predecoded_pixels if predecoded_pixels is not None else decode_image_stream(stream, ctx.mupdf_doc)
         if pixels is None:
             return None
 

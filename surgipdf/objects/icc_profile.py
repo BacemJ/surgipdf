@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 
@@ -43,14 +44,16 @@ def is_standard_srgb_profile(raw_icc: bytes) -> bool:
     return not any(tok in text for tok in exclusions)
 
 
+@functools.lru_cache(maxsize=4)
+def _get_compact_srgb_zopfli(iterations: int) -> bytes:
+    return zopfli_compress(_COMPACT_SRGB_RAW, iterations=iterations)
+
+
 class ICCProfileOptimizer:
     """Optimizes /ICCBased streams via compact sRGB replacement and SHA-256 deduplication."""
 
     def __init__(self, config: CompressionConfig) -> None:
         self.config = config
-        self._compact_srgb_zopfli = zopfli_compress(
-            _COMPACT_SRGB_RAW, iterations=config.zopfli_iterations
-        )
 
     def optimize(self, pdf: pikepdf.Pdf) -> list[ObjectEvent]:
         events: list[ObjectEvent] = []
@@ -91,9 +94,10 @@ class ICCProfileOptimizer:
                 and raw_stream_len > self.config.icc_bloat_threshold_bytes
                 and is_standard_srgb_profile(raw_icc)
             ):
-                if len(self._compact_srgb_zopfli) < raw_stream_len:
+                compact_srgb_z = _get_compact_srgb_zopfli(self.config.zopfli_iterations)
+                if len(compact_srgb_z) < raw_stream_len:
                     icc_stream.write(
-                        self._compact_srgb_zopfli, filter=pikepdf.Name.FlateDecode
+                        compact_srgb_z, filter=pikepdf.Name.FlateDecode
                     )
                     new_len = len(icc_stream.read_raw_bytes())
                     raw_icc = _COMPACT_SRGB_RAW

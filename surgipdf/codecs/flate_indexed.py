@@ -10,9 +10,15 @@ import zopfli.zlib
 from surgipdf.codecs.base import CodecAdapter, CodecResult
 
 
-def zopfli_compress(data: bytes, iterations: int = 15) -> bytes:
+def zopfli_compress(
+    data: bytes, iterations: int = 15, blocksplitting: bool = True
+) -> bytes:
     """Compress raw bytes into a zlib-wrapped Flate stream using Zopfli."""
-    return zopfli.zlib.compress(data, numiterations=iterations)
+    return zopfli.zlib.compress(
+        data,
+        numiterations=iterations,
+        blocksplitting=1 if blocksplitting else 0,
+    )
 
 
 def pack_indices_rows(indices_2d: np.ndarray, bpc: int) -> np.ndarray:
@@ -136,20 +142,23 @@ class FlateIndexedCodec(CodecAdapter):
         raw_bytes = rows.tobytes()
         pred_bytes = apply_png_predictor_15(rows, bpp=1)
 
-        z_raw = zopfli_compress(raw_bytes, iterations=self.zopfli_iterations)
-        z_pred = zopfli_compress(pred_bytes, iterations=self.zopfli_iterations)
-
-        if len(z_pred) < len(z_raw):
-            chosen = z_pred
-            decode_parms = {
+        # Pick raw vs predictor via fast zlib-9 check, then compress winner once
+        use_pred = len(zlib.compress(pred_bytes, 9)) < len(zlib.compress(raw_bytes, 9))
+        winner = pred_bytes if use_pred else raw_bytes
+        if len(winner) > 120_000:
+            chosen = zopfli_compress(winner, iterations=min(self.zopfli_iterations, 3), blocksplitting=False)
+        else:
+            chosen = zopfli_compress(winner, iterations=self.zopfli_iterations)
+        decode_parms = (
+            {
                 "Predictor": 15,
                 "Colors": 1,
                 "BitsPerComponent": bpc,
                 "Columns": w,
             }
-        else:
-            chosen = z_raw
-            decode_parms = None
+            if use_pred
+            else None
+        )
 
         return CodecResult(
             data=chosen,
@@ -176,17 +185,24 @@ class FlateIndexedCodec(CodecAdapter):
         # Pick raw vs predictor with a cheap zlib-9 estimate, then run Zopfli ONCE on the winner
         # (Zopfli on both variants cost ~2x; >5 iterations gains <0.5% on sparse planes).
         use_pred = len(zlib.compress(pred_bytes, 9)) < len(zlib.compress(raw_bytes, 9))
-        iters = min(self.zopfli_iterations, 8)
-        if use_pred:
-            data = zopfli_compress(pred_bytes, iterations=iters)
-            decode_parms = {
+        winner = pred_bytes if use_pred else raw_bytes
+        if len(winner) > 200_000:
+            # Sparse/large alpha planes (>200 KB) incur multi-second O(N^2) Zopfli blocksplitting
+            data = zlib.compress(winner, 9)
+        elif len(winner) > 64_000:
+            data = zopfli_compress(winner, iterations=min(self.zopfli_iterations, 3), blocksplitting=False)
+        else:
+            data = zopfli_compress(winner, iterations=min(self.zopfli_iterations, 8))
+        decode_parms = (
+            {
                 "Predictor": 15,
                 "Colors": 1,
                 "BitsPerComponent": bpc,
                 "Columns": w,
             }
-        else:
-            data, decode_parms = zopfli_compress(raw_bytes, iterations=iters), None
+            if use_pred
+            else None
+        )
         return CodecResult(
             data=data,
             pdf_filter=self.pdf_filter,
@@ -217,11 +233,10 @@ class FlateIndexedCodec(CodecAdapter):
 
         raw_bytes = rows.tobytes()
         pred_bytes = apply_png_predictor_15(rows, bpp=colors)
-        z_raw = zopfli_compress(raw_bytes, iterations=self.zopfli_iterations)
-        z_pred = zopfli_compress(pred_bytes, iterations=self.zopfli_iterations)
+        use_pred = len(zlib.compress(pred_bytes, 9)) < len(zlib.compress(raw_bytes, 9))
 
-        if len(z_pred) < len(z_raw):
-            chosen = z_pred
+        if use_pred:
+            chosen = zopfli_compress(pred_bytes, iterations=self.zopfli_iterations)
             decode_parms = {
                 "Predictor": 15,
                 "Colors": colors,
@@ -229,7 +244,7 @@ class FlateIndexedCodec(CodecAdapter):
                 "Columns": w,
             }
         else:
-            chosen = z_raw
+            chosen = zopfli_compress(raw_bytes, iterations=self.zopfli_iterations)
             decode_parms = None
 
         return CodecResult(
