@@ -72,6 +72,12 @@ class CompressionConfig:
     enable_mrc: bool = False
     mrc_min_dpi: float = 150.0
     mrc_background_dpi: float = 150.0
+    # Closed-loop gate: PSNR/MS-SSIM of the composited page, judged at this render DPI
+    mrc_gate_dpi: float = 300.0
+    # Soft-mask coverage depth for anti-aliased ink (1 = hard JBIG2 stencil only)
+    mrc_alpha_bits: int = 4
+    # Fringe share (anti-aliased / all ink pixels) below which a hard JBIG2 stencil is used
+    mrc_stencil_fringe_ratio: float = 0.08
 
     # Future-ready codec adapters (Invariant 6)
     use_future_jxl: bool = False
@@ -116,6 +122,8 @@ class CompressionConfig:
                 cull_offpage_paths=True,
                 purge_xmp_metadata=True,
                 zopfli_iterations=15,
+                # MRC is gated by the same PSNR/MS-SSIM invariants (closed-loop), so it is safe by default
+                enable_mrc=True,
             )
         elif prof == QualityProfile.MAX:
             base = cls(

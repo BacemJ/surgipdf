@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import zlib
+
 import numpy as np
 import zopfli.zlib
 
@@ -159,6 +161,42 @@ class FlateIndexedCodec(CodecAdapter):
             decode_parms=decode_parms,
             lossless=True,
             codec_name=f"flate-indexed-{bpc}bit",
+        )
+
+    def encode_gray_levels(self, levels: np.ndarray, bpc: int) -> CodecResult:
+        """Pack integer gray levels (0 .. 2**bpc-1) as a /DeviceGray 1/2/4/8-bit Flate image.
+
+        Used for soft-mask coverage planes: a sparse plane (mostly 0 with thin anti-aliased edges)
+        compresses to a fraction of an 8-bit plane at the same visual accuracy.
+        """
+        h, w = levels.shape
+        rows = pack_indices_rows(levels.astype(np.uint8), bpc)
+        raw_bytes = rows.tobytes()
+        pred_bytes = apply_png_predictor_15(rows, bpp=1)
+        # Pick raw vs predictor with a cheap zlib-9 estimate, then run Zopfli ONCE on the winner
+        # (Zopfli on both variants cost ~2x; >5 iterations gains <0.5% on sparse planes).
+        use_pred = len(zlib.compress(pred_bytes, 9)) < len(zlib.compress(raw_bytes, 9))
+        iters = min(self.zopfli_iterations, 8)
+        if use_pred:
+            data = zopfli_compress(pred_bytes, iterations=iters)
+            decode_parms = {
+                "Predictor": 15,
+                "Colors": 1,
+                "BitsPerComponent": bpc,
+                "Columns": w,
+            }
+        else:
+            data, decode_parms = zopfli_compress(raw_bytes, iterations=iters), None
+        return CodecResult(
+            data=data,
+            pdf_filter=self.pdf_filter,
+            bits_per_component=bpc,
+            color_space="/DeviceGray",
+            width=w,
+            height=h,
+            decode_parms=decode_parms,
+            lossless=True,
+            codec_name=f"flate-gray-{bpc}bit",
         )
 
     def encode_lossless_direct(self, pixels: np.ndarray) -> CodecResult:

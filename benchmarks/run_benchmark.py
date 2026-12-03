@@ -22,7 +22,13 @@ import pymupdf
 from surgipdf.config import CompressionConfig, QualityProfile
 from surgipdf.metrics import compute_ms_ssim, compute_psnr_db
 from surgipdf.pipeline import compress_pdf
-from tests.fixtures.generator import FIXTURES_DIR, generate_all_fixtures
+from tests.fixtures.generator import SOURCE_PDFS_DIR, generate_all_fixtures
+
+TESTS_DIR = _ROOT / "tests"
+SURGIPDF_BALANCED_DIR = TESTS_DIR / "surgipdf_balanced"
+SURGIPDF_MAX_DIR = TESTS_DIR / "surgipdf_max"
+QPDF_DIR = TESTS_DIR / "qpdf"
+GOSTSCRIPT_DIR = TESTS_DIR / "gostscript"
 
 
 def _find_ghostscript() -> str | None:
@@ -103,12 +109,15 @@ def _run_ocrmypdf(exe: str, src: Path, dst: Path) -> float | None:
 
 
 def run_corpus_benchmark(corpus_dir: Path | None = None) -> list[dict[str, Any]]:
-    """Run benchmark across all fixtures and print comparison table."""
+    """Run benchmark across all sourcePDFs and persist engine outputs under tests/."""
     if corpus_dir is None:
-        generate_all_fixtures(FIXTURES_DIR)
-        pdfs = sorted(FIXTURES_DIR.glob("*.pdf"))
+        generate_all_fixtures(SOURCE_PDFS_DIR, overwrite=False)
+        pdfs = sorted(SOURCE_PDFS_DIR.glob("*.pdf"))
     else:
         pdfs = sorted(corpus_dir.glob("*.pdf"))
+
+    for d in (SURGIPDF_BALANCED_DIR, SURGIPDF_MAX_DIR, QPDF_DIR, GOSTSCRIPT_DIR):
+        d.mkdir(parents=True, exist_ok=True)
 
     gs_exe = _find_ghostscript()
     ocr_exe = shutil.which("ocrmypdf")
@@ -121,8 +130,12 @@ def run_corpus_benchmark(corpus_dir: Path | None = None) -> list[dict[str, Any]]
             entry: dict[str, Any] = {"name": src.name, "input_bytes": in_size, "engines": {}}
 
             # SurgiPDF balanced & max
+            out_dirs = {
+                QualityProfile.BALANCED: SURGIPDF_BALANCED_DIR,
+                QualityProfile.MAX: SURGIPDF_MAX_DIR,
+            }
             for prof in (QualityProfile.BALANCED, QualityProfile.MAX):
-                out_p = tmp / f"{src.stem}_surgi_{prof.value}.pdf"
+                out_p = out_dirs[prof] / src.name
                 tel = compress_pdf(src, out_p, CompressionConfig.from_profile(prof))
                 ms_ssim, psnr = _eval_visual(src, out_p)
                 entry["engines"][f"surgipdf-{prof.value}"] = {
@@ -134,7 +147,7 @@ def run_corpus_benchmark(corpus_dir: Path | None = None) -> list[dict[str, Any]]
                 }
 
             # QPDF / pikepdf baseline
-            qpdf_out = tmp / f"{src.stem}_qpdf.pdf"
+            qpdf_out = QPDF_DIR / src.name
             q_ms = _run_qpdf_baseline(src, qpdf_out)
             q_sz = qpdf_out.stat().st_size
             q_ssim, q_psnr = _eval_visual(src, qpdf_out)
@@ -148,7 +161,7 @@ def run_corpus_benchmark(corpus_dir: Path | None = None) -> list[dict[str, Any]]
 
             # Ghostscript (/printer = 300dpi)
             if gs_exe:
-                gs_out = tmp / f"{src.stem}_gs.pdf"
+                gs_out = GOSTSCRIPT_DIR / src.name
                 gs_ms = _run_ghostscript(gs_exe, src, gs_out, preset="/printer")
                 if gs_ms is not None:
                     gs_sz = gs_out.stat().st_size

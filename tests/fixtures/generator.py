@@ -15,7 +15,8 @@ import pikepdf
 from PIL import Image, ImageCms, ImageDraw, ImageFont
 
 
-FIXTURES_DIR = Path(__file__).resolve().parent
+SOURCE_PDFS_DIR = Path(__file__).resolve().parent.parent / "sourcePDFs"
+FIXTURES_DIR = SOURCE_PDFS_DIR
 
 
 def _lzw_compress(data: bytes) -> bytes:
@@ -555,8 +556,10 @@ def build_mixed_mrc_scan(path: Path) -> Path:
     return path
 
 
-def generate_all_fixtures(out_dir: Path | None = None) -> dict[str, Path]:
-    target = out_dir or FIXTURES_DIR
+def generate_all_fixtures(
+    out_dir: Path | None = None, overwrite: bool = False
+) -> dict[str, Path]:
+    target = out_dir or SOURCE_PDFS_DIR
     target.mkdir(parents=True, exist_ok=True)
     builders = {
         "false_rgb_scan": (target / "false_rgb_scan.pdf", build_false_rgb_scan),
@@ -570,7 +573,10 @@ def generate_all_fixtures(out_dir: Path | None = None) -> dict[str, Path]:
         "embedded_font_doc": (target / "embedded_font_doc.pdf", build_embedded_font_doc),
         "mixed_mrc_scan": (target / "mixed_mrc_scan.pdf", build_mixed_mrc_scan),
     }
-    return {name: fn(p) for name, (p, fn) in builders.items()}
+    return {
+        name: (fn(p) if (overwrite or not p.exists()) else p)
+        for name, (p, fn) in builders.items()
+    }
 
 
 if __name__ == "__main__":

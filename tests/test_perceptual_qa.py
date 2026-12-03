@@ -13,12 +13,15 @@ import pytest
 from surgipdf.config import CompressionConfig, QualityProfile
 from surgipdf.metrics import compute_ms_ssim, compute_psnr_db
 from surgipdf.pipeline import compress_pdf
-from tests.fixtures.generator import FIXTURES_DIR, generate_all_fixtures
+from tests.fixtures.generator import SOURCE_PDFS_DIR, generate_all_fixtures
+
+TESTS_DIR = Path(__file__).resolve().parent
+SURGIPDF_BALANCED_DIR = TESTS_DIR / "surgipdf_balanced"
 
 
 @pytest.fixture(scope="session", autouse=True)
 def ensure_fixtures() -> dict[str, Path]:
-    return generate_all_fixtures(FIXTURES_DIR)
+    return generate_all_fixtures(SOURCE_PDFS_DIR, overwrite=False)
 
 
 def _render_pages_300dpi(pdf_path: Path) -> list[np.ndarray]:
@@ -62,15 +65,15 @@ def _find_ghostscript() -> str | None:
     ],
 )
 def test_perceptual_qa_300dpi(
-    tmp_path: Path,
     fixture_name: str,
     min_ms_ssim: float,
     min_psnr: float,
     exact_pixels: bool,
 ) -> None:
     """Render every page at 300 DPI via MuPDF and verify MS-SSIM, PSNR, or pixel exactness."""
-    src = FIXTURES_DIR / f"{fixture_name}.pdf"
-    dst = tmp_path / f"{fixture_name}_compressed.pdf"
+    src = SOURCE_PDFS_DIR / f"{fixture_name}.pdf"
+    SURGIPDF_BALANCED_DIR.mkdir(parents=True, exist_ok=True)
+    dst = SURGIPDF_BALANCED_DIR / f"{fixture_name}.pdf"
     compress_pdf(src, dst, config=CompressionConfig.from_profile(QualityProfile.BALANCED))
 
     pages_in = _render_pages_300dpi(src)
@@ -90,10 +93,11 @@ def test_perceptual_qa_300dpi(
             assert psnr >= min_psnr, f"{fixture_name} PSNR={psnr:.2f} < {min_psnr}"
 
 
-def test_mrc_perceptual_qa_300dpi(tmp_path: Path) -> None:
+def test_mrc_perceptual_qa_300dpi() -> None:
     """Verify MRC mode meets MS-SSIM >= 0.995 at 300 DPI on mixed text+photo page."""
-    src = FIXTURES_DIR / "mixed_mrc_scan.pdf"
-    dst = tmp_path / "mixed_mrc_out.pdf"
+    src = SOURCE_PDFS_DIR / "mixed_mrc_scan.pdf"
+    SURGIPDF_BALANCED_DIR.mkdir(parents=True, exist_ok=True)
+    dst = SURGIPDF_BALANCED_DIR / "mixed_mrc_scan.pdf"
     cfg = CompressionConfig.from_profile(QualityProfile.BALANCED, enable_mrc=True)
     compress_pdf(src, dst, config=cfg)
 
@@ -103,15 +107,16 @@ def test_mrc_perceptual_qa_300dpi(tmp_path: Path) -> None:
     assert score >= 0.995, f"MRC MS-SSIM={score:.5f} < 0.995"
 
 
-def test_ghostscript_renders_all_outputs_cleanly(tmp_path: Path) -> None:
+def test_ghostscript_renders_all_outputs_cleanly() -> None:
     """Validate SurgiPDF outputs render in Ghostscript with zero errors."""
     gs = _find_ghostscript()
     if gs is None:
         pytest.skip("Ghostscript not installed")
 
+    SURGIPDF_BALANCED_DIR.mkdir(parents=True, exist_ok=True)
     for name in ("false_rgb_scan", "ui_diagram_flat", "transparent_smask", "legacy_codecs", "cad_vectors_bloat"):
-        src = FIXTURES_DIR / f"{name}.pdf"
-        dst = tmp_path / f"{name}_gs.pdf"
+        src = SOURCE_PDFS_DIR / f"{name}.pdf"
+        dst = SURGIPDF_BALANCED_DIR / f"{name}.pdf"
         compress_pdf(src, dst)
         proc = subprocess.run(
             [gs, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=nullpage", str(dst)],

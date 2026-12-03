@@ -31,6 +31,56 @@ class JP2Codec(CodecAdapter):
     def is_available(cls) -> bool:
         return "JPEG2000" in Image.SAVE
 
+    @staticmethod
+    def encode_at_db(pixels: np.ndarray, db: float) -> bytes:
+        """Encode uint8 (H, W[, 3]) at one OpenJPEG PSNR target (dB) and return the JP2 bytes."""
+        mode = "L" if pixels.ndim == 2 else "RGB"
+        buf = io.BytesIO()
+        Image.fromarray(pixels.astype(np.uint8), mode=mode).save(
+            buf,
+            format="JPEG2000",
+            no_jp2=False,
+            irreversible=True,
+            quality_mode="dB",
+            quality_layers=[float(db)],
+        )
+        return buf.getvalue()
+
+    def search_min_bytes(
+        self,
+        pixels: np.ndarray,
+        accept,
+        lo_db: float = 34.0,
+        hi_db: float = 66.0,
+        tol_db: float = 0.5,
+    ) -> tuple[bytes, float] | None:
+        """Bisect the OpenJPEG dB target for the SMALLEST stream whose decoded result passes `accept`.
+
+        `accept(decoded_uint8)` is a caller-supplied closed-loop gate (e.g. page-level PSNR/MS-SSIM
+        of the final composite). Returns (jp2_bytes, db) or None if even `hi_db` fails. Replaces the
+        fixed +1/+3.5/+6.5/+9.5 dB ladder, which overshoots by several dB and wastes bytes.
+        """
+        mode = "L" if pixels.ndim == 2 else "RGB"
+
+        def _try(db: float) -> tuple[bytes, bool]:
+            data = self.encode_at_db(pixels, db)
+            decoded = np.array(Image.open(io.BytesIO(data)).convert(mode))
+            return data, bool(accept(decoded))
+
+        best_data, ok = _try(hi_db)
+        if not ok:
+            return None
+        best_db = hi_db
+        lo, hi = lo_db, hi_db
+        while hi - lo > tol_db:
+            mid = 0.5 * (lo + hi)
+            data, ok = _try(mid)
+            if ok:
+                best_data, best_db, hi = data, mid, mid
+            else:
+                lo = mid
+        return best_data, best_db
+
     def encode(
         self,
         pixels: np.ndarray,

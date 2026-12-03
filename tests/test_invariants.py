@@ -21,12 +21,16 @@ from surgipdf.codecs.jbig2_codec import JBIG2Codec
 from surgipdf.config import CompressionConfig, QualityProfile
 from surgipdf.objects.base import commit_with_rollback
 from surgipdf.pipeline import SurgiPDFPipeline, compress_pdf
-from tests.fixtures.generator import FIXTURES_DIR, generate_all_fixtures
+from tests.fixtures.generator import FIXTURES_DIR, SOURCE_PDFS_DIR, generate_all_fixtures
+
+TESTS_DIR = Path(__file__).resolve().parent
+SURGIPDF_BALANCED_DIR = TESTS_DIR / "surgipdf_balanced"
+GOSTSCRIPT_DIR = TESTS_DIR / "gostscript"
 
 
 @pytest.fixture(scope="session", autouse=True)
 def ensure_fixtures() -> dict[str, Path]:
-    return generate_all_fixtures(FIXTURES_DIR)
+    return generate_all_fixtures(SOURCE_PDFS_DIR, overwrite=False)
 
 
 def _image_filters(pdf_path: Path) -> list[str]:
@@ -320,9 +324,46 @@ def test_mrc_segmentation_mode(tmp_path: Path) -> None:
 
     assert dst.stat().st_size < src.stat().st_size * 0.25
     filters = set(_image_filters(dst))
-    assert "/JBIG2Decode" in filters
+    # Background is always JPX; crisp bitmap text uses a JBIG2 stencil, anti-aliased text uses an
+    # N-bit Flate coverage plane (/SMask) so edge pixels blend instead of snapping to full ink.
     assert "/JPXDecode" in filters
+    assert filters & {"/JBIG2Decode", "/FlateDecode"}
     assert any(e.category == "image_mrc" and e.decision == "transformed" for e in telemetry.events)
+
+
+def test_mrc_beats_ghostscript_printer_on_mixed_scan() -> None:
+    """MRC output must be smaller than Ghostscript /printer AND meet the 300 DPI quality invariants."""
+    import shutil
+
+    gs = shutil.which("gs") or shutil.which("gswin64c")
+    if gs is None:
+        pytest.skip("Ghostscript not installed")
+    src = SOURCE_PDFS_DIR / "mixed_mrc_scan.pdf"
+    SURGIPDF_BALANCED_DIR.mkdir(parents=True, exist_ok=True)
+    GOSTSCRIPT_DIR.mkdir(parents=True, exist_ok=True)
+    ours = SURGIPDF_BALANCED_DIR / "mixed_mrc_scan.pdf"
+    ref = GOSTSCRIPT_DIR / "mixed_mrc_scan.pdf"
+    compress_pdf(src, ours, config=CompressionConfig.from_profile(QualityProfile.BALANCED))
+    subprocess.run(
+        [gs, "-sDEVICE=pdfwrite", "-dPDFSETTINGS=/printer", "-dNOPAUSE", "-dQUIET", "-dBATCH",
+         f"-sOutputFile={ref}", str(src)],
+        check=True,
+        timeout=60,
+    )
+    assert ours.stat().st_size < ref.stat().st_size
+
+    from surgipdf.metrics import compute_ms_ssim, compute_psnr_db
+
+    def _render(p: Path) -> np.ndarray:
+        d = pymupdf.open(p)
+        pm = d[0].get_pixmap(dpi=300, alpha=False)
+        arr = np.frombuffer(pm.samples, dtype=np.uint8).reshape(pm.height, pm.width, pm.n).copy()
+        d.close()
+        return arr
+
+    a, b = _render(src), _render(ours)
+    assert compute_ms_ssim(a, b) >= 0.995
+    assert compute_psnr_db(a, b) >= 41.5
 
 
 def test_future_codec_flags(tmp_path: Path) -> None:
