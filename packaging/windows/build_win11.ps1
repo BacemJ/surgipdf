@@ -1,4 +1,4 @@
-# Build standalone Windows 11 distribution (dist\surgipdf\surgipdf.exe)
+# Build standalone Windows 11 portable app at dist\Windows\surgiPDF-Prtable\surgipdf.exe
 $ErrorActionPreference = "Stop"
 
 $Root = Resolve-Path (Join-Path $PSScriptRoot "..\..")
@@ -10,10 +10,18 @@ if (-not (Test-Path $PyInstaller)) {
     & (Join-Path $Root ".venv\Scripts\pip.exe") install pyinstaller
 }
 
+$WindowsDist = Join-Path $Root "dist\Windows"
+$StageOut = Join-Path $WindowsDist "surgipdf"
+$FinalOut = Join-Path $WindowsDist "surgiPDF-Prtable"
+
+if (Test-Path $StageOut) { Remove-Item -Recurse -Force $StageOut }
+if (Test-Path $FinalOut) { Remove-Item -Recurse -Force $FinalOut }
+
 & $PyInstaller `
     --noconfirm `
     --clean `
     --name surgipdf `
+    --distpath "$WindowsDist" `
     --onedir `
     --console `
     --paths "$Root" `
@@ -33,4 +41,6 @@ if (-not (Test-Path $PyInstaller)) {
     --exclude-module pytest `
     packaging\windows\entrypoint.py
 
-Write-Host "`nBuilt Windows 11 bundle at: $Root\dist\surgipdf\surgipdf.exe"
+Move-Item -Path $StageOut -Destination $FinalOut
+
+Write-Host "`nBuilt Windows 11 portable app at: $FinalOut\surgipdf.exe"

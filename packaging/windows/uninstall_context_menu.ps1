@@ -2,7 +2,7 @@
 $ErrorActionPreference = "Stop"
 
 $Root = Resolve-Path (Join-Path $PSScriptRoot "..\..")
-$DistExe = Join-Path $Root "dist\surgipdf\surgipdf.exe"
+$DistExe = Join-Path $Root "dist\Windows\surgiPDF-Prtable\surgipdf.exe"
 $VenvExe = Join-Path $Root ".venv\Scripts\surgipdf.exe"
 
 if (Test-Path $DistExe) {

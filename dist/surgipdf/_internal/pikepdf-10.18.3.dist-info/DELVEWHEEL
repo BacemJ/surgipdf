@@ -1,2 +1,0 @@
-Version: 1.13.1
-Arguments: ['C:\\Users\\runneradmin\\AppData\\Local\\Temp\\cibw-run-ogv5wxks\\cp314-win_amd64\\build\\venv\\Scripts\\delvewheel', 'repair', '--add-path', 'D:\\a\\_temp\\qpdf/bin', '-w', 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\cibw-run-ogv5wxks\\cp314-win_amd64\\repaired_wheel', 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\cibw-run-ogv5wxks\\cp314-win_amd64\\built_wheel\\pikepdf-10.18.3-cp314-abi3-win_amd64.whl']

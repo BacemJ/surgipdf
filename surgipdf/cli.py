@@ -155,6 +155,20 @@ def main(
         return
 
     if input_pdf is None:
+        if getattr(sys, "frozen", False) and sys.platform == "win32":
+            keys = install_context_menu()
+            click.echo("SurgiPDF portable setup complete!")
+            click.echo("Registered Windows 11 Explorer right-click menu entries:")
+            for k in keys:
+                click.echo(f"  - {k}")
+            click.echo("\nHow to use:")
+            click.echo("  Right-click any PDF or folder -> Show more options -> SurgiPDF -> max / balanced")
+            click.echo("  (To remove later, run: surgipdf.exe --uninstall-context-menu)")
+            try:
+                input("\nPress Enter to close...")
+            except EOFError:
+                pass
+            return
         click.echo("Error: INPUT_PDF (or --batch / --install-context-menu) is required.", err=True)
         sys.exit(2)
 

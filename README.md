@@ -24,6 +24,27 @@ Optional future-codec plugins (`pillow-jxl-plugin`, `brotli`):
 .\.venv\Scripts\pip.exe install -e ".[future,dev]"
 ```
 
+### Windows 11 Portable App & Right-Click Menu
+
+#### For End Users (Portable Install — No Python Required)
+1. **Download** the `surgiPDF-Prtable` folder (built at `dist\Windows\surgiPDF-Prtable`) and **copy it to a permanent location** on your PC (for example, `C:\Apps\surgiPDF-Prtable\`).
+   *(Keep the folder there — the Windows context menu links directly to `surgipdf.exe` inside it.)*
+2. **Double-click `surgipdf.exe`** inside `surgiPDF-Prtable\`.
+   - Running `surgipdf.exe` with no arguments automatically registers **`SurgiPDF > max, balanced`** in your Windows 11 Explorer right-click menu (`HKCU`, no admin rights required).
+3. **Use in File Explorer:**
+   - Right-click any `.pdf` file, any folder, or empty space inside a folder → **Show more options** (or `Shift + Right-Click`) → **`SurgiPDF`** → **`max`** or **`balanced`**.
+   - On a folder, `SurgiPDF` recursively processes the folder and all subfolders, writing `<name>-surgiPDF-max.pdf` or `<name>-surgiPDF-balanced.pdf` alongside each source file while skipping already-processed `-surgiPDF-*` outputs.
+4. **Uninstall the Explorer menu entries (optional):**
+   ```powershell
+   .\surgipdf.exe --uninstall-context-menu
+   ```
+
+#### Building the Portable App from Source
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\windows\build_win11.ps1
+```
+This outputs the ready-to-distribute folder directly to `dist\Windows\surgiPDF-Prtable\`.
+
 ## CLI Usage
 
 ```powershell

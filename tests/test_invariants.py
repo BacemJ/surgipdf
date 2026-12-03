@@ -450,3 +450,24 @@ def test_batch_folder_recursive_and_suffixes(tmp_path: Path) -> None:
     assert not (root / "a-surgiPDF-balanced-surgiPDF-max.pdf").exists()
 
 
+def test_frozen_zero_arg_registers_context_menu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify running frozen surgipdf.exe with no args triggers context-menu setup."""
+    import sys
+    import surgipdf.cli as cli_mod
+
+    called: list[bool] = []
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        cli_mod,
+        "install_context_menu",
+        lambda: called.append(True) or [r"HKCU\Software\Classes\Directory\shell\SurgiPDF"],
+    )
+    runner = CliRunner()
+    res = runner.invoke(cli_main, [], input="\n")
+    assert res.exit_code == 0, res.output
+    assert called == [True]
+    assert "SurgiPDF portable setup complete!" in res.output
+
+
+
