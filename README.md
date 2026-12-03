@@ -27,14 +27,15 @@ Optional future-codec plugins (`pillow-jxl-plugin`, `brotli`):
 ### Windows 11 Portable App & Right-Click Menu
 
 #### For End Users (Portable Install — No Python Required)
-1. **Download** the `surgiPDF-Prtable` folder (built at `dist\Windows\surgiPDF-Prtable`) and **copy it to a permanent location** on your PC (for example, `C:\Apps\surgiPDF-Prtable\`).
+1. **Download `surgiPDF-Prtable-win11.zip`** from the [GitHub Releases](https://github.com/BacemJ/surgipdf/releases) page (or [direct latest download](https://github.com/BacemJ/surgipdf/releases/latest/download/surgiPDF-Prtable-win11.zip)).
+2. **Extract** the `surgiPDF-Prtable` folder to a **permanent location** on your PC (for example, `C:\Apps\surgiPDF-Prtable\`).
    *(Keep the folder there — the Windows context menu links directly to `surgipdf.exe` inside it.)*
-2. **Double-click `surgipdf.exe`** inside `surgiPDF-Prtable\`.
+3. **Double-click `surgipdf.exe`** inside `surgiPDF-Prtable\`.
    - Running `surgipdf.exe` with no arguments automatically registers **`SurgiPDF > max, balanced`** in your Windows 11 Explorer right-click menu (`HKCU`, no admin rights required).
-3. **Use in File Explorer:**
+4. **Use in File Explorer:**
    - Right-click any `.pdf` file, any folder, or empty space inside a folder → **Show more options** (or `Shift + Right-Click`) → **`SurgiPDF`** → **`max`** or **`balanced`**.
    - On a folder, `SurgiPDF` recursively processes the folder and all subfolders, writing `<name>-surgiPDF-max.pdf` or `<name>-surgiPDF-balanced.pdf` alongside each source file while skipping already-processed `-surgiPDF-*` outputs.
-4. **Uninstall the Explorer menu entries (optional):**
+5. **Uninstall the Explorer menu entries (optional):**
    ```powershell
    .\surgipdf.exe --uninstall-context-menu
    ```
@@ -43,7 +44,7 @@ Optional future-codec plugins (`pillow-jxl-plugin`, `brotli`):
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\windows\build_win11.ps1
 ```
-This outputs the ready-to-distribute folder directly to `dist\Windows\surgiPDF-Prtable\`.
+This outputs `dist\Windows\surgiPDF-Prtable\` and packages it into `dist\Windows\surgiPDF-Prtable-win11.zip`. Pushing a `v*` tag (`git tag v0.1.0; git push origin v0.1.0`) also builds and attaches this zip to GitHub Releases automatically via `.github/workflows/release-win11.yml`.
 
 ## CLI Usage
 

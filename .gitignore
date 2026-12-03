@@ -8,18 +8,22 @@ __pycache__/
 venv/
 env/
 
-# Testing & caches
+# Testing, linters & caches
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 
-# PyInstaller & packaging outputs
+# PyInstaller & packaging outputs (including dist\Windows\surgiPDF-Prtable-win11.zip)
 build/
 dist/
 *.spec
 *.egg
+*.whl
 wheels/
 
-# OS / Editor
+# Logs & OS / Editor
+*.log
 .DS_Store
 Thumbs.db

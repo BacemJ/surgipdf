@@ -1,21 +1,33 @@
 # Build standalone Windows 11 portable app at dist\Windows\surgiPDF-Prtable\surgipdf.exe
+# and package it as dist\Windows\surgiPDF-Prtable-win11.zip
 $ErrorActionPreference = "Stop"
 
 $Root = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 Set-Location $Root
 
-$PyInstaller = Join-Path $Root ".venv\Scripts\pyinstaller.exe"
-if (-not (Test-Path $PyInstaller)) {
+$VenvPyInstaller = Join-Path $Root ".venv\Scripts\pyinstaller.exe"
+$VenvPip = Join-Path $Root ".venv\Scripts\pip.exe"
+
+if (Test-Path $VenvPyInstaller) {
+    $PyInstaller = $VenvPyInstaller
+} elseif (Get-Command pyinstaller -ErrorAction SilentlyContinue) {
+    $PyInstaller = "pyinstaller"
+} elseif (Test-Path $VenvPip) {
     Write-Host "Installing PyInstaller into .venv..."
-    & (Join-Path $Root ".venv\Scripts\pip.exe") install pyinstaller
+    & $VenvPip install pyinstaller
+    $PyInstaller = $VenvPyInstaller
+} else {
+    throw "PyInstaller not found. Create .venv and install dependencies or install pyinstaller on PATH."
 }
 
 $WindowsDist = Join-Path $Root "dist\Windows"
 $StageOut = Join-Path $WindowsDist "surgipdf"
 $FinalOut = Join-Path $WindowsDist "surgiPDF-Prtable"
+$ZipOut = Join-Path $WindowsDist "surgiPDF-Prtable-win11.zip"
 
 if (Test-Path $StageOut) { Remove-Item -Recurse -Force $StageOut }
 if (Test-Path $FinalOut) { Remove-Item -Recurse -Force $FinalOut }
+if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
 
 & $PyInstaller `
     --noconfirm `
@@ -43,4 +55,8 @@ if (Test-Path $FinalOut) { Remove-Item -Recurse -Force $FinalOut }
 
 Move-Item -Path $StageOut -Destination $FinalOut
 
+Write-Host "`nCompressing $FinalOut -> $ZipOut..."
+Compress-Archive -Path $FinalOut -DestinationPath $ZipOut -CompressionLevel Optimal -Force
+
 Write-Host "`nBuilt Windows 11 portable app at: $FinalOut\surgipdf.exe"
+Write-Host "Created downloadable zip at:      $ZipOut"
