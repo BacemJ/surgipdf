@@ -12,6 +12,7 @@ import click
 from surgipdf.batch import BatchItemResult, run_batch
 from surgipdf.config import CompressionConfig, QualityProfile
 from surgipdf.pipeline import SurgiPDFPipeline
+from surgipdf.telemetry import StageTelemetry
 from surgipdf.windows_menu import install_context_menu, uninstall_context_menu
 
 
@@ -21,6 +22,81 @@ def _fmt_bytes(n: int) -> str:
     if abs(n) < 1024 * 1024:
         return f"{n / 1024.0:.1f} KB"
     return f"{n / (1024.0 * 1024.0):.2f} MB"
+
+
+def _fmt_duration(ms: float) -> str:
+    if ms < 1000.0:
+        return f"{ms:.0f} ms"
+    if ms < 60_000.0:
+        return f"{ms / 1000.0:.2f} s"
+    mins = int(ms // 60_000.0)
+    secs = (ms % 60_000.0) / 1000.0
+    return f"{mins}m {secs:.1f}s"
+
+
+def _format_stage_summary(st: StageTelemetry) -> str:
+    saved = max(0, st.bytes_before - st.bytes_after)
+    saved_txt = f", saved {_fmt_bytes(saved)}" if saved > 0 else ""
+
+    if st.stage.startswith("Stage 0"):
+        return f"{st.objects_processed} mapped objects"
+    if st.stage.startswith("Stage 1"):
+        return f"{st.objects_transformed} purged/unwrapped{saved_txt}"
+    if st.stage.startswith("Stage 2"):
+        canon = st.notes.get("dedup_canonical", 0)
+        unified = st.notes.get("dedup_unified", 0)
+        icc_opt = st.notes.get("icc_optimized", 0)
+        dedup_txt = f"{canon} unique -> {unified} unified" if unified else "0 unified"
+        return f"{dedup_txt}, {icc_opt} ICC optimized{saved_txt}"
+    if st.stage.startswith("Stage 3"):
+        parts = [f"{st.objects_transformed} optimized", f"{st.objects_skipped} skipped"]
+        if st.objects_rolled_back:
+            parts.append(f"{st.objects_rolled_back} rolled back")
+        return f"{st.objects_processed} fonts ({', '.join(parts)}){saved_txt}"
+    if st.stage.startswith("Stage 4"):
+        parts = [f"{st.objects_transformed} optimized", f"{st.objects_skipped} skipped"]
+        if st.objects_rolled_back:
+            parts.append(f"{st.objects_rolled_back} rolled back")
+        return f"{st.objects_processed} streams ({', '.join(parts)}){saved_txt}"
+    if st.stage.startswith("Stage 5"):
+        parts = [f"{st.objects_transformed} optimized", f"{st.objects_skipped} skipped"]
+        if st.objects_rolled_back:
+            parts.append(f"{st.objects_rolled_back} rolled back")
+        return f"{st.objects_processed} rasters ({', '.join(parts)}){saved_txt}"
+    if st.stage.startswith("Stage 6"):
+        return f"{_fmt_bytes(st.bytes_after)} packed"
+    return f"{st.objects_processed} processed{saved_txt}"
+
+
+class _StagePrinter:
+    """Renders per-stage summaries and overwrites transient detail lines in TTYs."""
+
+    def __init__(self, indent: str = "  ") -> None:
+        self._indent = indent
+        self._last_len = 0
+        self._is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+
+    def detail(self, message: str) -> None:
+        if not self._is_tty:
+            return
+        line = f"{self._indent}  {message}"
+        pad = max(0, self._last_len - len(line))
+        sys.stdout.write(f"\r{line}{' ' * pad}")
+        sys.stdout.flush()
+        self._last_len = len(line)
+
+    def clear_detail(self) -> None:
+        if self._is_tty and self._last_len > 0:
+            sys.stdout.write(f"\r{' ' * self._last_len}\r")
+            sys.stdout.flush()
+            self._last_len = 0
+
+    def stage(self, idx: int, total: int, st: StageTelemetry) -> None:
+        self.clear_detail()
+        summary = _format_stage_summary(st)
+        click.echo(
+            f"{self._indent}[{idx}/{total}] {st.stage} - {summary} ({_fmt_duration(st.duration_ms)})"
+        )
 
 
 @click.command(context_settings={"help_option_names": ["-h", "--help"]})
@@ -220,7 +296,15 @@ def main(
             )
             sys.exit(2)
 
-    telemetry = pipeline.compress(input_pdf, output_pdf)
+    click.echo(f"SurgiPDF [{config.profile.value}] optimizing: {input_pdf.name}")
+    printer = _StagePrinter(indent="  ")
+    telemetry = pipeline.compress(
+        input_pdf,
+        output_pdf,
+        on_stage=printer.stage,
+        on_detail=printer.detail,
+    )
+    printer.clear_detail()
 
     if report_json is not None:
         report_json.parent.mkdir(parents=True, exist_ok=True)
@@ -229,7 +313,7 @@ def main(
     click.echo(
         f"SurgiPDF [{config.profile.value}]: "
         f"{_fmt_bytes(telemetry.input_bytes)} -> {_fmt_bytes(telemetry.output_bytes)} "
-        f"({telemetry.reduction_percent:.1f}% saved in {telemetry.total_duration_ms:.0f} ms)"
+        f"({telemetry.reduction_percent:.1f}% saved in {_fmt_duration(telemetry.total_duration_ms)})"
     )
     breakdown = telemetry.category_breakdown()
     if breakdown:
@@ -257,8 +341,13 @@ def _handle_batch(
 ) -> None:
     mode_label = "overwrite original PDF" if overwrite else f"suffix {suffix}"
     click.echo(f"SurgiPDF [{profile}, {mode_label}] scanning: {batch_target}")
+    printer = _StagePrinter(indent="  ")
+
+    def _on_item_start(idx: int, total: int, src: Path) -> None:
+        click.echo(f"[{idx}/{total}] {src.name}")
 
     def _on_progress(idx: int, total: int, item: BatchItemResult) -> None:
+        printer.clear_detail()
         if item.success:
             saved = (
                 (1.0 - item.output_bytes / item.input_bytes) * 100.0
@@ -272,10 +361,19 @@ def _handle_batch(
             )
             click.echo(
                 f"[{idx}/{total}] {item.source.name} -> {dst_label} "
-                f"({_fmt_bytes(item.input_bytes)} -> {_fmt_bytes(item.output_bytes)}, {saved:.1f}% saved)"
+                f"({_fmt_bytes(item.input_bytes)} -> {_fmt_bytes(item.output_bytes)}, "
+                f"{saved:.1f}% saved, {_fmt_duration(item.duration_ms)})"
             )
+            if total >= 3 and item.stage_timings:
+                phases = " | ".join(
+                    f"S{i} {_fmt_duration(ms)}" for i, (_, ms) in enumerate(item.stage_timings)
+                )
+                click.echo(f"  Phases: {phases}")
         else:
-            click.echo(f"[{idx}/{total}] FAILED {item.source}: {item.error}", err=True)
+            click.echo(
+                f"[{idx}/{total}] FAILED {item.source}: {item.error} ({_fmt_duration(item.duration_ms)})",
+                err=True,
+            )
 
     summary = run_batch(
         batch_target,
@@ -284,6 +382,9 @@ def _handle_batch(
         verify_qa=verify_qa,
         overwrite=overwrite,
         on_progress=_on_progress,
+        on_item_start=_on_item_start,
+        on_stage=printer.stage,
+        on_detail=printer.detail,
     )
 
     if not summary.items:
@@ -297,7 +398,8 @@ def _handle_batch(
         click.echo(
             f"\nDone: {summary.succeeded} succeeded, {summary.failed} failed | "
             f"Total: {_fmt_bytes(summary.total_input_bytes)} -> "
-            f"{_fmt_bytes(summary.total_output_bytes)} ({pct:.1f}% saved)"
+            f"{_fmt_bytes(summary.total_output_bytes)} ({pct:.1f}% saved) "
+            f"in {_fmt_duration(summary.total_duration_ms)}"
         )
 
     if pause:

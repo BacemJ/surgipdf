@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -53,7 +54,13 @@ class SurgiPDFPipeline:
         with pikepdf.open(in_path) as pdf:
             return PDFAuditor().audit(pdf, file_size_bytes=size, max_dpi=self.config.max_dpi)
 
-    def compress(self, input_path: str | Path, output_path: str | Path) -> PipelineTelemetry:
+    def compress(
+        self,
+        input_path: str | Path,
+        output_path: str | Path,
+        on_stage: Callable[[int, int, StageTelemetry], None] | None = None,
+        on_detail: Callable[[str], None] | None = None,
+    ) -> PipelineTelemetry:
         """Execute Stages 0-6 and write optimized PDF to output_path."""
         in_path = Path(input_path)
         out_path = Path(output_path)
@@ -81,6 +88,13 @@ class SurgiPDFPipeline:
         else:
             stage_out_path = out_path
 
+        total_stages = 7
+
+        def _emit_stage(idx: int, st: StageTelemetry) -> None:
+            telemetry.stages.append(st)
+            if on_stage is not None:
+                on_stage(idx, total_stages, st)
+
         rolled_back_in_place = False
         try:
             with StageTimer() as total_timer:
@@ -88,13 +102,14 @@ class SurgiPDFPipeline:
                     # Stage 0: Pre-Flight & True Rendered DPI Mapping
                     with StageTimer() as t0:
                         dpi_result = CTMDpiMapper().analyze(pdf)
-                    telemetry.stages.append(
+                    _emit_stage(
+                        1,
                         StageTelemetry(
                             stage="Stage 0: Pre-Flight & DPI Mapping",
                             duration_ms=t0.elapsed_ms,
                             objects_processed=len(dpi_result.min_dpi),
                             notes={"mapped_images": len(dpi_result.min_dpi)},
-                        )
+                        ),
                     )
 
                     # Stage 1: Structural Purge & Garbage Collection
@@ -102,8 +117,9 @@ class SurgiPDFPipeline:
                     with StageTimer() as t1:
                         s1_events = struct_opt.purge(pdf)
                     telemetry.events.extend(s1_events)
-                    telemetry.stages.append(
-                        _summarize_stage("Stage 1: Structural Purge", t1.elapsed_ms, s1_events)
+                    _emit_stage(
+                        2,
+                        _summarize_stage("Stage 1: Structural Purge", t1.elapsed_ms, s1_events),
                     )
 
                     # Stage 2: Global SHA-256 Deduplication & ICC Optimization
@@ -112,24 +128,31 @@ class SurgiPDFPipeline:
                         dedup_events = GlobalDeduplicator(self.config).deduplicate(pdf)
                         s2_events = icc_events + dedup_events
                     telemetry.events.extend(s2_events)
-                    telemetry.stages.append(
-                        _summarize_stage("Stage 2: SHA-256 Dedup & ICC", t2.elapsed_ms, s2_events)
-                    )
+                    s2_stage = _summarize_stage("Stage 2: SHA-256 Dedup & ICC", t2.elapsed_ms, s2_events)
+                    s2_stage.notes = {
+                        "dedup_canonical": len({e.target_codec for e in dedup_events}),
+                        "dedup_unified": len(dedup_events),
+                        "icc_optimized": sum(1 for e in icc_events if e.decision == "transformed"),
+                        "icc_skipped": sum(1 for e in icc_events if e.decision == "skipped"),
+                    }
+                    _emit_stage(3, s2_stage)
 
                     # Stage 3: Font Subsetting & Merging
                     with StageTimer() as t3:
                         s3_events = FontOptimizer(self.config).optimize(pdf)
                     telemetry.events.extend(s3_events)
-                    telemetry.stages.append(
-                        _summarize_stage("Stage 3: Font Subsetting", t3.elapsed_ms, s3_events)
+                    _emit_stage(
+                        4,
+                        _summarize_stage("Stage 3: Font Subsetting", t3.elapsed_ms, s3_events),
                     )
 
                     # Stage 4: Vector & Content Stream Optimization
                     with StageTimer() as t4:
                         s4_events = VectorContentOptimizer(self.config).optimize(pdf)
                     telemetry.events.extend(s4_events)
-                    telemetry.stages.append(
-                        _summarize_stage("Stage 4: Vector & Content Streams", t4.elapsed_ms, s4_events)
+                    _emit_stage(
+                        5,
+                        _summarize_stage("Stage 4: Vector & Content Streams", t4.elapsed_ms, s4_events),
                     )
 
                     # Sync intermediate PDF in memory so pikepdf objgen == PyMuPDF xref
@@ -150,17 +173,20 @@ class SurgiPDFPipeline:
                     try:
                         with StageTimer() as t5:
                             s5_events, any_downsampled = self._run_stage5_rasters(
-                                synced_pdf, mupdf_doc
+                                synced_pdf, mupdf_doc, on_detail=on_detail
                             )
                         telemetry.events.extend(s5_events)
-                        telemetry.stages.append(
-                            _summarize_stage("Stage 5: Surgical Raster & MRC", t5.elapsed_ms, s5_events)
+                        _emit_stage(
+                            6,
+                            _summarize_stage("Stage 5: Surgical Raster & MRC", t5.elapsed_ms, s5_events),
                         )
                     finally:
                         mupdf_doc.close()
 
                     # Stage 6: Final Packaging (/ObjStm & /XRef) & Perceptual Audit
                     with StageTimer() as t6:
+                        if on_detail is not None:
+                            on_detail("Final Packaging: writing /ObjStm & /XRef...")
                         struct_opt.save_packed(synced_pdf, stage_out_path)
                         out_bytes = stage_out_path.stat().st_size
 
@@ -194,16 +220,17 @@ class SurgiPDFPipeline:
                         ):
                             audit_target = in_path if rolled_back_in_place else stage_out_path
                             telemetry.perceptual_audit = self._run_perceptual_audit(
-                                in_path, audit_target
+                                in_path, audit_target, on_detail=on_detail
                             )
 
-                    telemetry.stages.append(
+                    _emit_stage(
+                        7,
                         StageTelemetry(
                             stage="Stage 6: Final Packaging & QA",
                             duration_ms=t6.elapsed_ms,
                             bytes_before=len(mid_bytes),
                             bytes_after=out_bytes,
-                        )
+                        ),
                     )
 
                 if in_place and tmp_path is not None:
@@ -220,7 +247,10 @@ class SurgiPDFPipeline:
                 tmp_path.unlink(missing_ok=True)
 
     def _run_stage5_rasters(
-        self, pdf: pikepdf.Pdf, mupdf_doc: pymupdf.Document
+        self,
+        pdf: pikepdf.Pdf,
+        mupdf_doc: pymupdf.Document,
+        on_detail: Callable[[str], None] | None = None,
     ) -> tuple[list[ObjectEvent], bool]:
         events: list[ObjectEvent] = []
         any_downsampled = False
@@ -264,77 +294,113 @@ class SurgiPDFPipeline:
             if isinstance(sm, pikepdf.Stream):
                 smask_streams[sm.objgen] = sm
 
+        smask_items = list(smask_streams.items()) if self.config.enable_smask_optimization else []
+        raster_items = (
+            [(og, img) for og, img in image_streams.items() if og not in smask_streams]
+            if self.config.enable_raster_optimization
+            else []
+        )
+        total_rasters = len(smask_items) + len(raster_items)
+        processed = 0
+        optimized_count = 0
+        skipped_count = 0
+        rolled_back_count = 0
+
+        def _emit_raster_progress(label: str) -> None:
+            if on_detail is None or total_rasters == 0:
+                return
+            extra = f", {rolled_back_count} rolled back" if rolled_back_count else ""
+            on_detail(
+                f"[{processed}/{total_rasters}] {label}: "
+                f"{optimized_count} optimized, {skipped_count} skipped{extra}"
+            )
+
+        def _record_decision(decision: str) -> None:
+            nonlocal optimized_count, skipped_count, rolled_back_count
+            if decision == "transformed":
+                optimized_count += 1
+            elif decision == "skipped":
+                skipped_count += 1
+            elif decision == "rolled_back":
+                rolled_back_count += 1
+
         # Process SMasks first or separately so they aren't double-processed as base images
-        if self.config.enable_smask_optimization:
-            for og, sm_stream in smask_streams.items():
-                min_dpi = dpi_result.get_min_dpi(og)
-                res = registry.process_image(sm_stream, ctx, min_dpi=min_dpi, is_smask=True)
-                if res.downsampled:
-                    any_downsampled = True
-                events.append(
-                    ObjectEvent(
-                        object_id=res.object_id,
-                        category=res.category,
-                        source_format=res.source_format,
-                        target_codec=res.target_codec,
-                        decision=res.decision,
-                        bytes_before=res.bytes_before,
-                        bytes_after=res.bytes_after,
-                        reason=res.reason,
-                        min_dpi=res.min_dpi,
-                        downsampled=res.downsampled,
-                    )
+        for og, sm_stream in smask_items:
+            processed += 1
+            _emit_raster_progress("SMask")
+            min_dpi = dpi_result.get_min_dpi(og)
+            res = registry.process_image(sm_stream, ctx, min_dpi=min_dpi, is_smask=True)
+            if res.downsampled:
+                any_downsampled = True
+            _record_decision(res.decision)
+            _emit_raster_progress("SMask")
+            events.append(
+                ObjectEvent(
+                    object_id=res.object_id,
+                    category=res.category,
+                    source_format=res.source_format,
+                    target_codec=res.target_codec,
+                    decision=res.decision,
+                    bytes_before=res.bytes_before,
+                    bytes_after=res.bytes_after,
+                    reason=res.reason,
+                    min_dpi=res.min_dpi,
+                    downsampled=res.downsampled,
                 )
+            )
 
-        if self.config.enable_raster_optimization:
-            for og, img_stream in image_streams.items():
-                if og in smask_streams:
-                    continue
-                min_dpi = dpi_result.get_min_dpi(og)
+        for og, img_stream in raster_items:
+            processed += 1
+            _emit_raster_progress("raster image")
+            min_dpi = dpi_result.get_min_dpi(og)
 
-                # Optional MRC check (Phase 5)
-                if mrc is not None:
-                    eligible, mrc_pixels = self._eligible_for_mrc(img_stream, min_dpi, ctx)
-                    if eligible:
-                        mrc_res = mrc.try_segment_stream(
-                            img_stream, ctx, min_dpi=min_dpi, predecoded_pixels=mrc_pixels
-                        )
-                        if mrc_res is not None:
-                            if mrc_res.downsampled:
-                                any_downsampled = True
-                            events.append(
-                                ObjectEvent(
-                                    object_id=mrc_res.object_id,
-                                    category=mrc_res.category,
-                                    source_format=mrc_res.source_format,
-                                    target_codec=mrc_res.target_codec,
-                                    decision=mrc_res.decision,
-                                    bytes_before=mrc_res.bytes_before,
-                                    bytes_after=mrc_res.bytes_after,
-                                    reason=mrc_res.reason,
-                                    min_dpi=mrc_res.min_dpi,
-                                    downsampled=mrc_res.downsampled,
-                                )
+            # Optional MRC check (Phase 5)
+            if mrc is not None:
+                eligible, mrc_pixels = self._eligible_for_mrc(img_stream, min_dpi, ctx)
+                if eligible:
+                    mrc_res = mrc.try_segment_stream(
+                        img_stream, ctx, min_dpi=min_dpi, predecoded_pixels=mrc_pixels
+                    )
+                    if mrc_res is not None:
+                        if mrc_res.downsampled:
+                            any_downsampled = True
+                        _record_decision(mrc_res.decision)
+                        _emit_raster_progress("raster image")
+                        events.append(
+                            ObjectEvent(
+                                object_id=mrc_res.object_id,
+                                category=mrc_res.category,
+                                source_format=mrc_res.source_format,
+                                target_codec=mrc_res.target_codec,
+                                decision=mrc_res.decision,
+                                bytes_before=mrc_res.bytes_before,
+                                bytes_after=mrc_res.bytes_after,
+                                reason=mrc_res.reason,
+                                min_dpi=mrc_res.min_dpi,
+                                downsampled=mrc_res.downsampled,
                             )
-                            continue
+                        )
+                        continue
 
-                res = registry.process_image(img_stream, ctx, min_dpi=min_dpi, is_smask=False)
-                if res.downsampled:
-                    any_downsampled = True
-                events.append(
-                    ObjectEvent(
-                        object_id=res.object_id,
-                        category=res.category,
-                        source_format=res.source_format,
-                        target_codec=res.target_codec,
-                        decision=res.decision,
-                        bytes_before=res.bytes_before,
-                        bytes_after=res.bytes_after,
-                        reason=res.reason,
-                        min_dpi=res.min_dpi,
-                        downsampled=res.downsampled,
-                    )
+            res = registry.process_image(img_stream, ctx, min_dpi=min_dpi, is_smask=False)
+            if res.downsampled:
+                any_downsampled = True
+            _record_decision(res.decision)
+            _emit_raster_progress("raster image")
+            events.append(
+                ObjectEvent(
+                    object_id=res.object_id,
+                    category=res.category,
+                    source_format=res.source_format,
+                    target_codec=res.target_codec,
+                    decision=res.decision,
+                    bytes_before=res.bytes_before,
+                    bytes_after=res.bytes_after,
+                    reason=res.reason,
+                    min_dpi=res.min_dpi,
+                    downsampled=res.downsampled,
                 )
+            )
 
         return events, any_downsampled
 
@@ -361,7 +427,10 @@ class SurgiPDFPipeline:
         return False, None
 
     def _run_perceptual_audit(
-        self, in_path: Path, out_path: Path
+        self,
+        in_path: Path,
+        out_path: Path,
+        on_detail: Callable[[str], None] | None = None,
     ) -> PerceptualAuditResult:
         dpi = self.config.qa_render_dpi
         doc_in = pymupdf.open(in_path)
@@ -372,6 +441,8 @@ class SurgiPDFPipeline:
             ms_ssims: list[float] = []
             psnrs: list[float] = []
             for idx in range(n_pages):
+                if on_detail is not None:
+                    on_detail(f"[{idx + 1}/{n_pages}] perceptual QA @ {dpi} DPI")
                 p1 = doc_in[idx].get_pixmap(dpi=dpi, alpha=False)
                 p2 = doc_out[idx].get_pixmap(dpi=dpi, alpha=False)
                 a1 = np.frombuffer(p1.samples, dtype=np.uint8).reshape(p1.height, p1.width, p1.n)

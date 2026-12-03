@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import concurrent.futures
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from surgipdf.config import CompressionConfig, QualityProfile
 from surgipdf.pipeline import SurgiPDFPipeline
+from surgipdf.telemetry import StageTelemetry
 
 _KNOWN_SUFFIXES = ("-surgiPDF", ".surgipdf.tmp") + tuple(
     f"-surgiPDF-{p.value}" for p in QualityProfile
@@ -68,6 +70,8 @@ class BatchItemResult:
     success: bool
     input_bytes: int = 0
     output_bytes: int = 0
+    duration_ms: float = 0.0
+    stage_timings: list[tuple[str, float]] = field(default_factory=list)
     error: str = ""
 
 
@@ -76,6 +80,7 @@ class BatchSummary:
     target: Path
     profile: str
     items: list[BatchItemResult] = field(default_factory=list)
+    total_duration_ms: float = 0.0
 
     @property
     def succeeded(self) -> int:
@@ -96,18 +101,23 @@ class BatchSummary:
 
 def _compress_one_worker(
     args: tuple[Path, Path, str, bool],
+    on_stage: Callable[[int, int, StageTelemetry], None] | None = None,
+    on_detail: Callable[[str], None] | None = None,
 ) -> BatchItemResult:
     src, dst, profile_val, verify_qa = args
     config = CompressionConfig.from_profile(profile_val, verify_perceptual=verify_qa)
     pipeline = SurgiPDFPipeline(config=config)
+    t0 = time.perf_counter()
     try:
-        tel = pipeline.compress(src, dst)
+        tel = pipeline.compress(src, dst, on_stage=on_stage, on_detail=on_detail)
         return BatchItemResult(
             source=src,
             output=dst,
             success=True,
             input_bytes=tel.input_bytes,
             output_bytes=tel.output_bytes,
+            duration_ms=tel.total_duration_ms,
+            stage_timings=[(st.stage, st.duration_ms) for st in tel.stages],
         )
     except Exception as exc:
         return BatchItemResult(
@@ -115,6 +125,7 @@ def _compress_one_worker(
             output=dst,
             success=False,
             input_bytes=src.stat().st_size if src.exists() else 0,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
             error=str(exc),
         )
 
@@ -126,8 +137,12 @@ def run_batch(
     verify_qa: bool = False,
     overwrite: bool = False,
     on_progress: Callable[[int, int, BatchItemResult], None] | None = None,
+    on_item_start: Callable[[int, int, Path], None] | None = None,
+    on_stage: Callable[[int, int, StageTelemetry], None] | None = None,
+    on_detail: Callable[[str], None] | None = None,
 ) -> BatchSummary:
     """Compress a single PDF or all PDFs recursively under a folder (parallel for >=3 files)."""
+    t_batch_start = time.perf_counter()
     norm_target = normalize_explorer_path(target)
     prof = QualityProfile(profile)
     pdfs = collect_pdfs(norm_target)
@@ -157,18 +172,24 @@ def run_batch(
             workers = min(total, os.cpu_count() or 4)
             try:
                 with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
-                    for idx, item in enumerate(pool.map(_compress_one_worker, tasks), start=1):
+                    futures = [pool.submit(_compress_one_worker, t) for t in tasks]
+                    for idx, fut in enumerate(concurrent.futures.as_completed(futures), start=1):
+                        item = fut.result()
                         summary.items.append(item)
                         if on_progress is not None:
                             on_progress(idx, total, item)
+                summary.total_duration_ms = (time.perf_counter() - t_batch_start) * 1000.0
                 return summary
             except Exception:
                 summary.items.clear()
 
     for idx, task in enumerate(tasks, start=1):
-        item = _compress_one_worker(task)
+        if on_item_start is not None:
+            on_item_start(idx, total, task[0])
+        item = _compress_one_worker(task, on_stage=on_stage, on_detail=on_detail)
         summary.items.append(item)
         if on_progress is not None:
             on_progress(idx, total, item)
 
+    summary.total_duration_ms = (time.perf_counter() - t_batch_start) * 1000.0
     return summary

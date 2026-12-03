@@ -638,6 +638,74 @@ def test_windows_context_menu_uses_max_and_two_options(
         assert "--profile max" in sfx_cmd and "--suffix=-surgiPDF" in sfx_cmd
 
 
+def test_cli_stage_progress_summaries_and_timings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify per-stage global summaries, intermediate detail callbacks, and timings for 1 PDF."""
+    import io
+    import shutil
+    import surgipdf.cli as cli_mod
+
+    # 1. Pipeline callbacks: all 7 stages, Stage 2 dedup notes, Stage 5/6 detail updates
+    src_dup = SOURCE_PDFS_DIR / "duplicates_and_icc.pdf"
+    out_dup = tmp_path / "dup_out.pdf"
+    stages_seen: list[tuple[int, int, str, dict]] = []
+    details_seen: list[str] = []
+
+    cfg = CompressionConfig.from_profile("max", verify_perceptual=True, qa_render_dpi=100)
+    SurgiPDFPipeline(cfg).compress(
+        src_dup,
+        out_dup,
+        on_stage=lambda idx, total, st: stages_seen.append((idx, total, st.stage, dict(st.notes))),
+        on_detail=details_seen.append,
+    )
+    assert [(i, t) for i, t, _, _ in stages_seen] == [(k, 7) for k in range(1, 8)]
+    s2_notes = stages_seen[2][3]
+    assert s2_notes["dedup_unified"] >= 1
+    assert s2_notes["dedup_canonical"] >= 1
+    assert any("raster image:" in d for d in details_seen)
+    assert any("Final Packaging:" in d for d in details_seen)
+    assert any("perceptual QA @" in d for d in details_seen)
+
+    # 2. _StagePrinter TTY \r overwrite and cleanup
+    buf = io.StringIO()
+    buf.isatty = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr(cli_mod.sys, "stdout", buf)
+    printer = cli_mod._StagePrinter(indent="  ")
+    printer.detail("[1/10] raster image: 1 optimized, 0 skipped")
+    printer.clear_detail()
+    raw_tty = buf.getvalue()
+    assert "\r" in raw_tty
+    assert "[1/10] raster image: 1 optimized, 0 skipped" in raw_tty
+
+    # 3. Single-file CLI shows all 7 stages + global results + duration
+    runner = CliRunner()
+    single_out = tmp_path / "single_cli.pdf"
+    res_single = runner.invoke(
+        cli_main, [str(src_dup), str(single_out), "--profile", "max"]
+    )
+    assert res_single.exit_code == 0, res_single.output
+    for stage_idx in range(7):
+        assert f"[{stage_idx + 1}/7] Stage {stage_idx}:" in res_single.output
+    assert "unique ->" in res_single.output
+    assert "saved in " in res_single.output
+
+    # 4. Batch mode with 1 PDF also shows all 7 stages, per-PDF duration, and total time
+    one_pdf = tmp_path / "only_one.pdf"
+    shutil.copy2(SOURCE_PDFS_DIR / "cad_vectors_bloat.pdf", one_pdf)
+    res_one = runner.invoke(
+        cli_main, ["--batch", str(one_pdf), "--profile", "max", "--overwrite", "--no-pause"]
+    )
+    assert res_one.exit_code == 0, res_one.output
+    assert "[1/1] only_one.pdf" in res_one.output
+    for stage_idx in range(7):
+        assert f"[{stage_idx + 1}/7] Stage {stage_idx}:" in res_one.output
+    assert "(overwritten)" in res_one.output
+    assert "Done: 1 succeeded, 0 failed |" in res_one.output
+    assert " in " in res_one.output.splitlines()[-1]
+
+
+
 
 
 
