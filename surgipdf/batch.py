@@ -11,7 +11,9 @@ from typing import Callable
 from surgipdf.config import CompressionConfig, QualityProfile
 from surgipdf.pipeline import SurgiPDFPipeline
 
-_KNOWN_SUFFIXES = tuple(f"-surgiPDF-{p.value}" for p in QualityProfile)
+_KNOWN_SUFFIXES = ("-surgiPDF", ".surgipdf.tmp") + tuple(
+    f"-surgiPDF-{p.value}" for p in QualityProfile
+)
 
 
 def normalize_explorer_path(raw_path: str | Path) -> Path:
@@ -122,6 +124,7 @@ def run_batch(
     profile: QualityProfile | str = QualityProfile.BALANCED,
     suffix_template: str = "-surgiPDF-{profile}",
     verify_qa: bool = False,
+    overwrite: bool = False,
     on_progress: Callable[[int, int, BatchItemResult], None] | None = None,
 ) -> BatchSummary:
     """Compress a single PDF or all PDFs recursively under a folder (parallel for >=3 files)."""
@@ -134,7 +137,12 @@ def run_batch(
         return summary
 
     tasks = [
-        (src, build_output_path(src, prof, suffix_template=suffix_template), prof.value, verify_qa)
+        (
+            src,
+            src if overwrite else build_output_path(src, prof, suffix_template=suffix_template),
+            prof.value,
+            verify_qa,
+        )
         for src in pdfs
     ]
 

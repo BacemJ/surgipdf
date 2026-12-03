@@ -502,5 +502,142 @@ def test_deduplicator_skips_hashing_unique_buckets(monkeypatch: pytest.MonkeyPat
     assert calls == 0
 
 
+def test_overwrite_in_place_and_surgipdf_suffix(tmp_path: Path) -> None:
+    """Verify safe atomic overwrite (single + batch) and -surgiPDF suffix deduplication."""
+    import shutil
+    from surgipdf.batch import collect_pdfs
+
+    # 1. Single-file atomic overwrite (shrinking case + micro-PDF rollback case)
+    shrink_copy = tmp_path / "bloat.pdf"
+    shutil.copy2(SOURCE_PDFS_DIR / "cad_vectors_bloat.pdf", shrink_copy)
+    orig_size = shrink_copy.stat().st_size
+    tel = compress_pdf(shrink_copy, shrink_copy, CompressionConfig.from_profile("max"))
+    assert tel.output_bytes < orig_size
+    assert shrink_copy.stat().st_size == tel.output_bytes
+
+    healthy_copy = tmp_path / "healthy.pdf"
+    shutil.copy2(SOURCE_PDFS_DIR / "healthy_optimal.pdf", healthy_copy)
+    healthy_orig_bytes = healthy_copy.read_bytes()
+    tel_healthy = compress_pdf(healthy_copy, healthy_copy, CompressionConfig.from_profile("max"))
+    assert tel_healthy.output_bytes <= len(healthy_orig_bytes)
+
+    # No orphaned temporary files
+    assert not list(tmp_path.glob("*.surgipdf.tmp.pdf"))
+
+    # 2. CLI --batch --profile max --suffix=-surgiPDF and --overwrite
+    batch_dir = tmp_path / "batch_test"
+    batch_dir.mkdir()
+    target_pdf = batch_dir / "report.pdf"
+    shutil.copy2(SOURCE_PDFS_DIR / "false_rgb_scan.pdf", target_pdf)
+    before_bytes = target_pdf.stat().st_size
+
+    runner = CliRunner()
+    res_suffix = runner.invoke(
+        cli_main,
+        ["--batch", str(batch_dir), "--profile", "max", "--suffix=-surgiPDF", "--no-pause"],
+    )
+    assert res_suffix.exit_code == 0, res_suffix.output
+    suffixed = batch_dir / "report-surgiPDF.pdf"
+    assert suffixed.is_file()
+    assert suffixed.stat().st_size < before_bytes
+    assert [p.name for p in collect_pdfs(batch_dir)] == ["report.pdf"]
+
+    res_overwrite = runner.invoke(
+        cli_main,
+        ["--batch", str(batch_dir), "--profile", "max", "--overwrite", "--no-pause"],
+    )
+    assert res_overwrite.exit_code == 0, res_overwrite.output
+    assert target_pdf.stat().st_size < before_bytes
+    assert "(overwritten)" in res_overwrite.output
+    assert not list(batch_dir.glob("*.surgipdf.tmp.pdf"))
+
+
+def test_windows_context_menu_uses_max_and_two_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify Explorer context menu always uses max profile with Overwrite & -surgiPDF options."""
+    import sys
+    import types
+    import surgipdf.windows_menu as wm
+
+    store: dict[str, dict[str, str]] = {
+        # Seed a legacy key to confirm install_context_menu purges stale entries
+        r"Software\Classes\SystemFileAssociations\.pdf\shell\SurgiPDF\shell\balanced\command": {
+            "": "old"
+        }
+    }
+
+    class _FakeKey:
+        def __init__(self, path: str) -> None:
+            self.path = path
+
+        def __enter__(self) -> "_FakeKey":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+    def _create_key_ex(_root: int, subkey: str, _res: int = 0, _sam: int = 0) -> _FakeKey:
+        store.setdefault(subkey, {})
+        return _FakeKey(subkey)
+
+    def _open_key(_root: int, subkey: str, _res: int = 0, _sam: int = 0) -> _FakeKey:
+        if subkey not in store and not any(k.startswith(subkey + "\\") for k in store):
+            raise FileNotFoundError(subkey)
+        store.setdefault(subkey, {})
+        return _FakeKey(subkey)
+
+    def _enum_key(key: _FakeKey, index: int) -> str:
+        prefix = key.path + "\\"
+        children = sorted(
+            {
+                k[len(prefix) :].split("\\", 1)[0]
+                for k in store
+                if k.startswith(prefix)
+            }
+        )
+        if index >= len(children):
+            raise OSError("No more data")
+        return children[index]
+
+    def _delete_key(_root: int, subkey: str) -> None:
+        if subkey not in store:
+            raise FileNotFoundError(subkey)
+        del store[subkey]
+
+    def _set_value_ex(key: _FakeKey, name: str, _res: int, _typ: int, value: str) -> None:
+        store[key.path][name] = value
+
+    fake_winreg = types.SimpleNamespace(
+        HKEY_CURRENT_USER=1,
+        KEY_READ=1,
+        KEY_WRITE=2,
+        REG_SZ=1,
+        CreateKeyEx=_create_key_ex,
+        OpenKey=_open_key,
+        EnumKey=_enum_key,
+        DeleteKey=_delete_key,
+        SetValueEx=_set_value_ex,
+    )
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
+
+    exe_path = tmp_path / "surgipdf.exe"
+    keys = wm.install_context_menu(exe_path)
+    assert len(keys) == 3
+
+    # Stale legacy `balanced` key was removed
+    assert not any("balanced" in k for k in store)
+
+    for base_subkey, _ in wm._SHELL_TARGETS:
+        ow_cmd = store[rf"{base_subkey}\shell\01_overwrite\command"][""]
+        sfx_cmd = store[rf"{base_subkey}\shell\02_suffix\command"][""]
+        assert store[rf"{base_subkey}\shell\01_overwrite"]["MUIVerb"] == "Overwrite original PDF"
+        assert store[rf"{base_subkey}\shell\02_suffix"]["MUIVerb"] == "Save as -surgiPDF"
+        assert "--profile max" in ow_cmd and "--overwrite" in ow_cmd
+        assert "--profile max" in sfx_cmd and "--suffix=-surgiPDF" in sfx_cmd
+
+
+
 
 

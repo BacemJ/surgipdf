@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import math
+import os
 import shutil
+import tempfile
 from pathlib import Path
 
 import cv2
@@ -57,6 +59,7 @@ class SurgiPDFPipeline:
         out_path = Path(output_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         input_bytes = in_path.stat().st_size
+        in_place = in_path.resolve() == out_path.resolve()
 
         telemetry = PipelineTelemetry(
             input_path=str(in_path),
@@ -65,127 +68,156 @@ class SurgiPDFPipeline:
             input_bytes=input_bytes,
         )
 
-        with StageTimer() as total_timer:
-            with pikepdf.open(in_path) as pdf:
-                # Stage 0: Pre-Flight & True Rendered DPI Mapping
-                with StageTimer() as t0:
-                    dpi_result = CTMDpiMapper().analyze(pdf)
-                telemetry.stages.append(
-                    StageTelemetry(
-                        stage="Stage 0: Pre-Flight & DPI Mapping",
-                        duration_ms=t0.elapsed_ms,
-                        objects_processed=len(dpi_result.min_dpi),
-                        notes={"mapped_images": len(dpi_result.min_dpi)},
-                    )
-                )
+        tmp_path: Path | None = None
+        if in_place:
+            fd, tmp_name = tempfile.mkstemp(
+                dir=out_path.parent,
+                prefix=f".{out_path.stem}.",
+                suffix=".surgipdf.tmp.pdf",
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            stage_out_path = tmp_path
+        else:
+            stage_out_path = out_path
 
-                # Stage 1: Structural Purge & Garbage Collection
-                struct_opt = StructureOptimizer(self.config)
-                with StageTimer() as t1:
-                    s1_events = struct_opt.purge(pdf)
-                telemetry.events.extend(s1_events)
-                telemetry.stages.append(
-                    _summarize_stage("Stage 1: Structural Purge", t1.elapsed_ms, s1_events)
-                )
-
-                # Stage 2: Global SHA-256 Deduplication & ICC Optimization
-                with StageTimer() as t2:
-                    icc_events = ICCProfileOptimizer(self.config).optimize(pdf)
-                    dedup_events = GlobalDeduplicator(self.config).deduplicate(pdf)
-                    s2_events = icc_events + dedup_events
-                telemetry.events.extend(s2_events)
-                telemetry.stages.append(
-                    _summarize_stage("Stage 2: SHA-256 Dedup & ICC", t2.elapsed_ms, s2_events)
-                )
-
-                # Stage 3: Font Subsetting & Merging
-                with StageTimer() as t3:
-                    s3_events = FontOptimizer(self.config).optimize(pdf)
-                telemetry.events.extend(s3_events)
-                telemetry.stages.append(
-                    _summarize_stage("Stage 3: Font Subsetting", t3.elapsed_ms, s3_events)
-                )
-
-                # Stage 4: Vector & Content Stream Optimization
-                with StageTimer() as t4:
-                    s4_events = VectorContentOptimizer(self.config).optimize(pdf)
-                telemetry.events.extend(s4_events)
-                telemetry.stages.append(
-                    _summarize_stage("Stage 4: Vector & Content Streams", t4.elapsed_ms, s4_events)
-                )
-
-                # Sync intermediate PDF in memory so pikepdf objgen == PyMuPDF xref
-                # and dead objects from Stages 1-4 are pruned before Stage 5
-                mid_buf = io.BytesIO()
-                pdf.save(
-                    mid_buf,
-                    compress_streams=True,
-                    recompress_flate=False,
-                    object_stream_mode=pikepdf.ObjectStreamMode.preserve,
-                )
-
-            # Stage 5: Surgical Raster & MRC Engine
-            mid_bytes = mid_buf.getvalue()
-            any_downsampled = False
-            with pikepdf.open(io.BytesIO(mid_bytes)) as synced_pdf:
-                mupdf_doc = pymupdf.open(stream=mid_bytes, filetype="pdf")
-                try:
-                    with StageTimer() as t5:
-                        s5_events, any_downsampled = self._run_stage5_rasters(
-                            synced_pdf, mupdf_doc
-                        )
-                    telemetry.events.extend(s5_events)
+        rolled_back_in_place = False
+        try:
+            with StageTimer() as total_timer:
+                with pikepdf.open(in_path) as pdf:
+                    # Stage 0: Pre-Flight & True Rendered DPI Mapping
+                    with StageTimer() as t0:
+                        dpi_result = CTMDpiMapper().analyze(pdf)
                     telemetry.stages.append(
-                        _summarize_stage("Stage 5: Surgical Raster & MRC", t5.elapsed_ms, s5_events)
-                    )
-                finally:
-                    mupdf_doc.close()
-
-                # Stage 6: Final Packaging (/ObjStm & /XRef) & Perceptual Audit
-                with StageTimer() as t6:
-                    struct_opt.save_packed(synced_pdf, out_path)
-                    out_bytes = out_path.stat().st_size
-
-                    # Micro-PDF safety net: if no image was downsampled and /ObjStm framing
-                    # made a tiny file slightly larger, retry without ObjStm or keep input
-                    if (
-                        out_bytes > input_bytes
-                        and not any_downsampled
-                        and not self.config.use_future_jxl
-                        and not self.config.use_future_brotli
-                    ):
-                        synced_pdf.save(
-                            out_path,
-                            object_stream_mode=pikepdf.ObjectStreamMode.preserve,
-                            compress_streams=True,
-                            recompress_flate=False,
+                        StageTelemetry(
+                            stage="Stage 0: Pre-Flight & DPI Mapping",
+                            duration_ms=t0.elapsed_ms,
+                            objects_processed=len(dpi_result.min_dpi),
+                            notes={"mapped_images": len(dpi_result.min_dpi)},
                         )
-                        out_bytes = out_path.stat().st_size
-                        if out_bytes > input_bytes:
-                            shutil.copyfile(in_path, out_path)
-                            out_bytes = out_path.stat().st_size
-
-                    if (
-                        self.config.verify_perceptual
-                        and not self.config.use_future_jxl
-                        and not self.config.use_future_brotli
-                    ):
-                        telemetry.perceptual_audit = self._run_perceptual_audit(
-                            in_path, out_path
-                        )
-
-                telemetry.stages.append(
-                    StageTelemetry(
-                        stage="Stage 6: Final Packaging & QA",
-                        duration_ms=t6.elapsed_ms,
-                        bytes_before=len(mid_bytes),
-                        bytes_after=out_bytes,
                     )
-                )
 
-        telemetry.output_bytes = out_path.stat().st_size
-        telemetry.total_duration_ms = total_timer.elapsed_ms
-        return telemetry
+                    # Stage 1: Structural Purge & Garbage Collection
+                    struct_opt = StructureOptimizer(self.config)
+                    with StageTimer() as t1:
+                        s1_events = struct_opt.purge(pdf)
+                    telemetry.events.extend(s1_events)
+                    telemetry.stages.append(
+                        _summarize_stage("Stage 1: Structural Purge", t1.elapsed_ms, s1_events)
+                    )
+
+                    # Stage 2: Global SHA-256 Deduplication & ICC Optimization
+                    with StageTimer() as t2:
+                        icc_events = ICCProfileOptimizer(self.config).optimize(pdf)
+                        dedup_events = GlobalDeduplicator(self.config).deduplicate(pdf)
+                        s2_events = icc_events + dedup_events
+                    telemetry.events.extend(s2_events)
+                    telemetry.stages.append(
+                        _summarize_stage("Stage 2: SHA-256 Dedup & ICC", t2.elapsed_ms, s2_events)
+                    )
+
+                    # Stage 3: Font Subsetting & Merging
+                    with StageTimer() as t3:
+                        s3_events = FontOptimizer(self.config).optimize(pdf)
+                    telemetry.events.extend(s3_events)
+                    telemetry.stages.append(
+                        _summarize_stage("Stage 3: Font Subsetting", t3.elapsed_ms, s3_events)
+                    )
+
+                    # Stage 4: Vector & Content Stream Optimization
+                    with StageTimer() as t4:
+                        s4_events = VectorContentOptimizer(self.config).optimize(pdf)
+                    telemetry.events.extend(s4_events)
+                    telemetry.stages.append(
+                        _summarize_stage("Stage 4: Vector & Content Streams", t4.elapsed_ms, s4_events)
+                    )
+
+                    # Sync intermediate PDF in memory so pikepdf objgen == PyMuPDF xref
+                    # and dead objects from Stages 1-4 are pruned before Stage 5
+                    mid_buf = io.BytesIO()
+                    pdf.save(
+                        mid_buf,
+                        compress_streams=True,
+                        recompress_flate=False,
+                        object_stream_mode=pikepdf.ObjectStreamMode.preserve,
+                    )
+
+                # Stage 5: Surgical Raster & MRC Engine
+                mid_bytes = mid_buf.getvalue()
+                any_downsampled = False
+                with pikepdf.open(io.BytesIO(mid_bytes)) as synced_pdf:
+                    mupdf_doc = pymupdf.open(stream=mid_bytes, filetype="pdf")
+                    try:
+                        with StageTimer() as t5:
+                            s5_events, any_downsampled = self._run_stage5_rasters(
+                                synced_pdf, mupdf_doc
+                            )
+                        telemetry.events.extend(s5_events)
+                        telemetry.stages.append(
+                            _summarize_stage("Stage 5: Surgical Raster & MRC", t5.elapsed_ms, s5_events)
+                        )
+                    finally:
+                        mupdf_doc.close()
+
+                    # Stage 6: Final Packaging (/ObjStm & /XRef) & Perceptual Audit
+                    with StageTimer() as t6:
+                        struct_opt.save_packed(synced_pdf, stage_out_path)
+                        out_bytes = stage_out_path.stat().st_size
+
+                        # Micro-PDF safety net: if no image was downsampled and /ObjStm framing
+                        # made a tiny file slightly larger, retry without ObjStm or keep input
+                        if (
+                            out_bytes > input_bytes
+                            and not any_downsampled
+                            and not self.config.use_future_jxl
+                            and not self.config.use_future_brotli
+                        ):
+                            synced_pdf.save(
+                                stage_out_path,
+                                object_stream_mode=pikepdf.ObjectStreamMode.preserve,
+                                compress_streams=True,
+                                recompress_flate=False,
+                            )
+                            out_bytes = stage_out_path.stat().st_size
+                            if out_bytes > input_bytes:
+                                if in_place:
+                                    rolled_back_in_place = True
+                                    out_bytes = input_bytes
+                                else:
+                                    shutil.copyfile(in_path, stage_out_path)
+                                    out_bytes = stage_out_path.stat().st_size
+
+                        if (
+                            self.config.verify_perceptual
+                            and not self.config.use_future_jxl
+                            and not self.config.use_future_brotli
+                        ):
+                            audit_target = in_path if rolled_back_in_place else stage_out_path
+                            telemetry.perceptual_audit = self._run_perceptual_audit(
+                                in_path, audit_target
+                            )
+
+                    telemetry.stages.append(
+                        StageTelemetry(
+                            stage="Stage 6: Final Packaging & QA",
+                            duration_ms=t6.elapsed_ms,
+                            bytes_before=len(mid_bytes),
+                            bytes_after=out_bytes,
+                        )
+                    )
+
+                if in_place and tmp_path is not None:
+                    if rolled_back_in_place:
+                        tmp_path.unlink(missing_ok=True)
+                    else:
+                        os.replace(tmp_path, out_path)
+
+            telemetry.output_bytes = out_path.stat().st_size
+            telemetry.total_duration_ms = total_timer.elapsed_ms
+            return telemetry
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
 
     def _run_stage5_rasters(
         self, pdf: pikepdf.Pdf, mupdf_doc: pymupdf.Document

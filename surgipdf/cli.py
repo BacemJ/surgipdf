@@ -47,6 +47,12 @@ def _fmt_bytes(n: int) -> str:
     help="Output stem suffix template used in --batch mode.",
 )
 @click.option(
+    "--overwrite",
+    is_flag=True,
+    default=False,
+    help="Overwrite original PDF file(s) in place instead of writing a suffixed copy.",
+)
+@click.option(
     "--pause/--no-pause",
     default=False,
     show_default=True,
@@ -57,7 +63,7 @@ def _fmt_bytes(n: int) -> str:
     "install_flag",
     is_flag=True,
     default=False,
-    help="Register `SurgiPDF > max, balanced` in Windows 11 Explorer right-click menu (HKCU).",
+    help="Register `SurgiPDF` (max profile: overwrite or -surgiPDF copy) in Windows 11 Explorer right-click menu (HKCU).",
 )
 @click.option(
     "--uninstall-context-menu",
@@ -118,6 +124,7 @@ def main(
     profile: str,
     batch_target: str | None,
     suffix: str,
+    overwrite: bool,
     pause: bool,
     install_flag: bool,
     uninstall_flag: bool,
@@ -151,7 +158,7 @@ def main(
         return
 
     if batch_target is not None:
-        _handle_batch(batch_target, profile, suffix, verify_qa, pause)
+        _handle_batch(batch_target, profile, suffix, overwrite, verify_qa, pause)
         return
 
     if input_pdf is None:
@@ -162,7 +169,11 @@ def main(
             for k in keys:
                 click.echo(f"  - {k}")
             click.echo("\nHow to use:")
-            click.echo("  Right-click any PDF or folder -> Show more options -> SurgiPDF -> max / balanced")
+            click.echo(
+                '  Right-click any PDF or folder -> Show more options -> SurgiPDF -> '
+                '"Overwrite original PDF" or "Save as -surgiPDF"'
+            )
+            click.echo("  (Always runs using the max compression profile.)")
             click.echo("  (To remove later, run: surgipdf.exe --uninstall-context-menu)")
             try:
                 input("\nPress Enter to close...")
@@ -200,8 +211,14 @@ def main(
         return
 
     if output_pdf is None:
-        click.echo("Error: OUTPUT_PDF is required unless --audit-only is set.", err=True)
-        sys.exit(2)
+        if overwrite:
+            output_pdf = input_pdf
+        else:
+            click.echo(
+                "Error: OUTPUT_PDF is required unless --audit-only or --overwrite is set.",
+                err=True,
+            )
+            sys.exit(2)
 
     telemetry = pipeline.compress(input_pdf, output_pdf)
 
@@ -234,10 +251,12 @@ def _handle_batch(
     batch_target: str,
     profile: str,
     suffix: str,
+    overwrite: bool,
     verify_qa: bool,
     pause: bool,
 ) -> None:
-    click.echo(f"SurgiPDF [{profile}] scanning: {batch_target}")
+    mode_label = "overwrite original PDF" if overwrite else f"suffix {suffix}"
+    click.echo(f"SurgiPDF [{profile}, {mode_label}] scanning: {batch_target}")
 
     def _on_progress(idx: int, total: int, item: BatchItemResult) -> None:
         if item.success:
@@ -246,8 +265,13 @@ def _handle_batch(
                 if item.input_bytes > 0
                 else 0.0
             )
+            dst_label = (
+                f"{item.output.name} (overwritten)"
+                if item.output == item.source
+                else item.output.name
+            )
             click.echo(
-                f"[{idx}/{total}] {item.source.name} -> {item.output.name} "
+                f"[{idx}/{total}] {item.source.name} -> {dst_label} "
                 f"({_fmt_bytes(item.input_bytes)} -> {_fmt_bytes(item.output_bytes)}, {saved:.1f}% saved)"
             )
         else:
@@ -258,6 +282,7 @@ def _handle_batch(
         profile=profile,
         suffix_template=suffix,
         verify_qa=verify_qa,
+        overwrite=overwrite,
         on_progress=_on_progress,
     )
 

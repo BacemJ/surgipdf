@@ -1,4 +1,4 @@
-# Register SurgiPDF > max, balanced in Windows 11 right-click menu (HKCU)
+# Register SurgiPDF (max profile: Overwrite original PDF / Save as -surgiPDF) in Windows 11 right-click menu (HKCU)
 $ErrorActionPreference = "Stop"
 
 $Root = Resolve-Path (Join-Path $PSScriptRoot "..\..")

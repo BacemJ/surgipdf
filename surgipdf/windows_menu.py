@@ -5,7 +5,12 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-_PROFILES = ("max", "balanced")
+_DEFAULT_WINDOWS_PROFILE = "max"
+
+_MENU_ACTIONS: tuple[tuple[str, str, str], ...] = (
+    ("01_overwrite", "Overwrite original PDF", "--overwrite"),
+    ("02_suffix", "Save as -surgiPDF", "--suffix=-surgiPDF"),
+)
 
 _SHELL_TARGETS = (
     (r"Software\Classes\SystemFileAssociations\.pdf\shell\SurgiPDF", "%1"),
@@ -24,15 +29,21 @@ def resolve_executable_path() -> Path:
     return Path(sys.executable).resolve()
 
 
-def _build_command(exe_path: Path, arg_token: str, profile: str) -> str:
+def _build_command(exe_path: Path, arg_token: str, extra_args: str) -> str:
     # Trailing space inside "%1 " / "%V " prevents trailing backslash (e.g. C:\) from escaping quote
     if exe_path.name.lower() == "surgipdf.exe":
-        return f'"{exe_path}" --batch "{arg_token} " --profile {profile} --pause'
-    return f'"{exe_path}" -m surgipdf.cli --batch "{arg_token} " --profile {profile} --pause'
+        return (
+            f'"{exe_path}" --batch "{arg_token} " '
+            f"--profile {_DEFAULT_WINDOWS_PROFILE} {extra_args} --pause"
+        )
+    return (
+        f'"{exe_path}" -m surgipdf.cli --batch "{arg_token} " '
+        f"--profile {_DEFAULT_WINDOWS_PROFILE} {extra_args} --pause"
+    )
 
 
 def install_context_menu(exe_path: Path | None = None) -> list[str]:
-    """Register `SurgiPDF > max, balanced` for PDF files and folders in HKCU."""
+    """Register `SurgiPDF` (max profile: overwrite or -surgiPDF copy) in HKCU."""
     if sys.platform != "win32":
         raise RuntimeError("Windows context menu registration is only supported on Windows.")
     import winreg
@@ -41,18 +52,21 @@ def install_context_menu(exe_path: Path | None = None) -> list[str]:
     registered_keys: list[str] = []
 
     for base_subkey, arg_token in _SHELL_TARGETS:
+        # Remove stale subcommands (e.g., legacy max/balanced keys) before reinstalling
+        _delete_tree(winreg, winreg.HKEY_CURRENT_USER, base_subkey)
+
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, base_subkey, 0, winreg.KEY_WRITE) as key:
             winreg.SetValueEx(key, "MUIVerb", 0, winreg.REG_SZ, "SurgiPDF")
             winreg.SetValueEx(key, "SubCommands", 0, winreg.REG_SZ, "")
             if target_exe.name.lower() == "surgipdf.exe":
                 winreg.SetValueEx(key, "Icon", 0, winreg.REG_SZ, f"{target_exe},0")
 
-        for prof in _PROFILES:
-            sub_path = rf"{base_subkey}\shell\{prof}"
+        for item_key, label, extra_args in _MENU_ACTIONS:
+            sub_path = rf"{base_subkey}\shell\{item_key}"
             with winreg.CreateKeyEx(
                 winreg.HKEY_CURRENT_USER, sub_path, 0, winreg.KEY_WRITE
             ) as sub_key:
-                winreg.SetValueEx(sub_key, "MUIVerb", 0, winreg.REG_SZ, prof)
+                winreg.SetValueEx(sub_key, "MUIVerb", 0, winreg.REG_SZ, label)
                 if target_exe.name.lower() == "surgipdf.exe":
                     winreg.SetValueEx(sub_key, "Icon", 0, winreg.REG_SZ, f"{target_exe},0")
 
@@ -61,7 +75,11 @@ def install_context_menu(exe_path: Path | None = None) -> list[str]:
                 winreg.HKEY_CURRENT_USER, cmd_path, 0, winreg.KEY_WRITE
             ) as cmd_key:
                 winreg.SetValueEx(
-                    cmd_key, "", 0, winreg.REG_SZ, _build_command(target_exe, arg_token, prof)
+                    cmd_key,
+                    "",
+                    0,
+                    winreg.REG_SZ,
+                    _build_command(target_exe, arg_token, extra_args),
                 )
 
         registered_keys.append(rf"HKCU\{base_subkey}")

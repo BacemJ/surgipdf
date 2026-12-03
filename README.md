@@ -31,10 +31,10 @@ Optional future-codec plugins (`pillow-jxl-plugin`, `brotli`):
 2. **Extract** the `surgiPDF-Prtable` folder to a **permanent location** on your PC (for example, `C:\Apps\surgiPDF-Prtable\`).
    *(Keep the folder there — the Windows context menu links directly to `surgipdf.exe` inside it.)*
 3. **Double-click `surgipdf.exe`** inside `surgiPDF-Prtable\`.
-   - Running `surgipdf.exe` with no arguments automatically registers **`SurgiPDF > max, balanced`** in your Windows 11 Explorer right-click menu (`HKCU`, no admin rights required).
+   - Running `surgipdf.exe` with no arguments automatically registers **`SurgiPDF > Overwrite original PDF, Save as -surgiPDF`** in your Windows 11 Explorer right-click menu (`HKCU`, no admin rights required). Both options always use the **`max`** profile.
 4. **Use in File Explorer:**
-   - Right-click any `.pdf` file, any folder, or empty space inside a folder → **Show more options** (or `Shift + Right-Click`) → **`SurgiPDF`** → **`max`** or **`balanced`**.
-   - On a folder, `SurgiPDF` recursively processes the folder and all subfolders, writing `<name>-surgiPDF-max.pdf` or `<name>-surgiPDF-balanced.pdf` alongside each source file while skipping already-processed `-surgiPDF-*` outputs.
+   - Right-click any `.pdf` file, any folder, or empty space inside a folder → **Show more options** (or `Shift + Right-Click`) → **`SurgiPDF`** → **`Overwrite original PDF`** or **`Save as -surgiPDF`**.
+   - On a folder, `SurgiPDF` recursively processes the folder and all subfolders using `--profile max`: **`Overwrite original PDF`** atomically replaces each source PDF, while **`Save as -surgiPDF`** writes `<name>-surgiPDF.pdf` alongside each source file and skips already-processed `-surgiPDF` / `-surgiPDF-*` outputs.
 5. **Uninstall the Explorer menu entries (optional):**
    ```powershell
    .\surgipdf.exe --uninstall-context-menu
