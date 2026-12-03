@@ -1,0 +1,25 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+.venv/
+venv/
+env/
+
+# Testing & caches
+.pytest_cache/
+.coverage
+htmlcov/
+
+# PyInstaller & packaging outputs
+build/
+dist/
+*.spec
+*.egg
+wheels/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
